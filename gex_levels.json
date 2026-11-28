@@ -1,5 +1,5 @@
 {
-  "timestamp_utc": "2026-11-28 18:05:47 UTC",
+  "timestamp_utc": "2026-11-28 18:20:51 UTC",
   "status": "DEGRADED_SYNTHETIC",
   "synthetic": true,
   "data_source": "TWELVE_DATA",
@@ -12,6 +12,11 @@
   "net_dex_m": -2.5,
   "net_gamma_regime": "LONG_GAMMA_MEAN_REVERT",
   "gamma_blast_active": false,
+  "gex_source": "SYNTHETIC_FALLBACK",
+  "gex_gamma_source": "NONE",
+  "gex_oi_source": "NONE",
+  "lse_contracts_used": 0,
+  "lse_gamma_contracts": 0,
   "call_distance_telemetry": "Call: +$35.00",
   "put_distance_telemetry": "Put: -$35.00",
   "is_corridor_valid": false,
