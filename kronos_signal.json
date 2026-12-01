@@ -1,5 +1,5 @@
 {
-  "timestamp_utc": "2026-12-01 22:35:44 UTC",
+  "timestamp_utc": "2026-12-01 22:50:56 UTC",
   "kronos_status": "ACTIVE_EVALUATION",
   "model": "momentum_sigmoid_10bar",
   "predicted_regime": "CHOP_CONSOLIDATION",
