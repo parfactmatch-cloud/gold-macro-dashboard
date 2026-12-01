@@ -1,5 +1,5 @@
 {
-  "timestamp_utc": "2026-12-01 07:20:50 UTC",
+  "timestamp_utc": "2026-12-01 07:35:48 UTC",
   "status": "DEGRADED_SYNTHETIC",
   "synthetic": true,
   "data_source": "TWELVE_DATA",
@@ -21,11 +21,11 @@
   "put_distance_telemetry": "Put: -$35.00",
   "is_corridor_valid": false,
   "order_flow": {
-    "session_poc": 3641.0,
-    "session_vah": 3656.0,
-    "session_val": 3626.0,
-    "profile_status": "SYNTHETIC_ESTIMATE",
-    "absorption_bias": "VALUE_ACCEPTED"
+    "session_poc": 3659.5,
+    "session_vah": 3668.0,
+    "session_val": 3651.5,
+    "profile_status": "CALCULATED",
+    "absorption_bias": "BULLISH_ABSORPTION"
   },
   "lse_telemetry": {
     "lse_status": "UNAVAILABLE",
