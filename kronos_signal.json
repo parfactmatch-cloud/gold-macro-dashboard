@@ -1,9 +1,7 @@
 {
-  "timestamp_utc": "2026-12-01 18:06:10 UTC",
-  "kronos_status": "ACTIVE_EVALUATION",
+  "kronos_status": "DATA_UNAVAILABLE",
   "model": "momentum_sigmoid_10bar",
-  "predicted_regime": "CHOP_CONSOLIDATION",
-  "bullish_probability": 0.41,
-  "bearish_probability": 0.59,
+  "predicted_regime": "NEUTRAL",
+  "bullish_probability": 0.5,
   "gatekeeper_approved": true
 }
