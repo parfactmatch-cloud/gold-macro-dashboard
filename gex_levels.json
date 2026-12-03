@@ -1,14 +1,14 @@
 {
-  "timestamp_utc": "2026-12-03 05:50:53 UTC",
+  "timestamp_utc": "2026-12-03 06:06:07 UTC",
   "status": "DEGRADED_SYNTHETIC",
   "synthetic": true,
   "data_source": "TWELVE_DATA",
-  "spot_xau": 3657.11,
-  "gld_close": 334.29,
+  "spot_xau": 3649.1,
+  "gld_close": 333.56,
   "conv_ratio": 10.94,
-  "call_wall_xau": 3692.11,
-  "put_wall_xau": 3622.11,
-  "gamma_flip_xau": 3645.11,
+  "call_wall_xau": 3684.1,
+  "put_wall_xau": 3614.1,
+  "gamma_flip_xau": 3637.1,
   "net_dex_m": -2.5,
   "net_gamma_regime": "LONG_GAMMA_MEAN_REVERT",
   "gamma_blast_active": false,
@@ -21,11 +21,11 @@
   "put_distance_telemetry": "Put: -$35.00",
   "is_corridor_valid": false,
   "order_flow": {
-    "session_poc": 3645.5,
-    "session_vah": 3653.5,
-    "session_val": 3635.0,
-    "profile_status": "CALCULATED",
-    "absorption_bias": "BEARISH_EXHAUSTION"
+    "session_poc": 3649.1,
+    "session_vah": 3664.1,
+    "session_val": 3634.1,
+    "profile_status": "SYNTHETIC_ESTIMATE",
+    "absorption_bias": "VALUE_ACCEPTED"
   },
   "lse_telemetry": {
     "lse_status": "UNAVAILABLE",
