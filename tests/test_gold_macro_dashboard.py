@@ -550,11 +550,14 @@ def _isolate_gex_output_file(tmp_path, monkeypatch):
     monkeypatch.setattr(gex, "OUTPUT_FILE", str(tmp_path / "gex_levels.json"))
 
 
-def _write_last_good(path, ts_age_minutes, source="LSE_HYBRID", as_of_age_minutes=None, synthetic=False):
+def _write_last_good(path, ts_age_minutes, source="LSE_HYBRID", as_of_age_minutes=None, synthetic=False,
+                     attempt_age_minutes=None, attempt_error=None):
     """A gex_levels.json as a previous sync run would have committed it.
 
     timestamp_utc is ts_age_minutes old; for a REUSED file, as_of_age_minutes
     is the age of the original fresh computation (the clock that matters).
+    attempt_age_minutes/attempt_error record the last LSE chain fetch
+    attempt (None = no attempt ever recorded, e.g. a pre-fix file).
     """
     now = datetime.now(timezone.utc)
     data = {
@@ -581,6 +584,9 @@ def _write_last_good(path, ts_age_minutes, source="LSE_HYBRID", as_of_age_minute
         data["lse_levels_reused"] = True
         data["lse_levels_as_of"] = (now - timedelta(minutes=as_of_age_minutes)).strftime("%Y-%m-%d %H:%M:%S UTC")
         data["lse_levels_age_minutes"] = float(as_of_age_minutes)
+    if attempt_age_minutes is not None:
+        data["lse_chain_last_attempt_utc"] = (now - timedelta(minutes=attempt_age_minutes)).strftime("%Y-%m-%d %H:%M:%S UTC")
+        data["lse_chain_last_error"] = attempt_error
     path.write_text(json.dumps(data))
     return data
 
@@ -786,3 +792,207 @@ def test_reuse_note():
     assert "2026-12-07 10:00:00 UTC" in note
     assert "45 min old" in note
     assert "not a fresh fetch" in note
+
+# ---------------------------------------------------------------- (n) Synthetic card honesty + attempt throttle
+# 7 Dec 2026: the radar card printed synthetic walls as institutional
+# levels (every number .96 — all spot ± round offsets) with
+# "Data Core: LSE_INSTITUTIONAL" and "CORRIDOR CLEAR", and the
+# playbook derived entry/SL/TP from those invented walls. The card
+# and the playbook must now warn loudly when synthetic.
+# The throttle gap underneath: PR #6 throttled the chain by reusing
+# last-good levels, but with no LSE fetch ever stored
+# (lse_levels_as_of null) the reuse path returns None, so every
+# 15-min run re-fetched the chain (~288 requests/day) into LSE's
+# 429. The last attempt (time + error) is now recorded in the
+# committed gex_levels.json, so a failed attempt throttles the next
+# runs too — the chain is genuinely fetched at most once an hour.
+def _pulse_kwargs(**over):
+    kw = dict(spot=3771.96, data_source="LSE_INSTITUTIONAL", us10y=5.08,
+              yield_bias="BEARISH_PRESSURE",
+              regime_str="🟩 LONG GAMMA (Mean-Reverting)", dex=-2.5,
+              dex_color="🔴", dex_label="Dealer Net Short",
+              call_wall=3806.96, put_wall=3736.96, gamma_flip=3759.96,
+              call_dist=35.0, put_dist=35.0, sync_time="2026-12-07 15:20:26 UTC")
+    kw.update(over)
+    return kw
+
+
+def test_radar_card_warns_when_synthetic():
+    """The 7 Dec card, rebuilt: warning up front, no LSE claim, no CLEAR."""
+    import telegram_engine as tg
+    card = tg.format_original_radar_card(**_pulse_kwargs(), synthetic=True, corridor_valid=False)
+    assert "SYNTHETIC LEVELS" in card
+    assert "NOT LIVE DATA" in card
+    assert "spot ± fixed offsets" in card
+    assert "Data Core</b>: LSE_INSTITUTIONAL" not in card
+    assert "SYNTHETIC (spot via LSE_INSTITUTIONAL)" in card
+    assert "CORRIDOR CLEAR" not in card
+    assert "CORRIDOR NOT VALID" in card
+    # Spot is the one live value and stays on the card.
+    assert "$3771.96" in card
+
+
+def test_radar_card_clean_when_healthy():
+    """Healthy levels: no warning, LSE credit kept, corridor clear."""
+    import telegram_engine as tg
+    card = tg.format_original_radar_card(**_pulse_kwargs(), synthetic=False, corridor_valid=True)
+    assert "SYNTHETIC" not in card
+    assert "Data Core</b>: LSE_INSTITUTIONAL" in card
+    assert "CORRIDOR CLEAR" in card
+
+
+def test_radar_card_no_corridor_clear_when_invalid():
+    """Corridor validity alone gates the CLEAR line, even if not synthetic."""
+    import telegram_engine as tg
+    card = tg.format_original_radar_card(**_pulse_kwargs(), synthetic=False, corridor_valid=False)
+    assert "CORRIDOR CLEAR" not in card
+    assert "CORRIDOR NOT VALID" in card
+
+
+def test_playbook_warns_when_synthetic():
+    """Playbook on synthetic levels: retitled, warned, not institutional."""
+    import telegram_engine as tg
+    book = tg.format_actionable_playbook(3771.96, 3806.96, 3736.96, 3759.96,
+                                         -2.5, "CHOP_CONSOLIDATION", 0.5, synthetic=True)
+    assert "SYNTHETIC LEVELS, DO NOT TRADE" in book
+    assert "SYNTHETIC LEVELS — NOT LIVE DATA" in book
+    assert "ACTIONABLE INSTITUTIONAL PLAYBOOK" not in book
+
+
+def test_playbook_clean_when_healthy():
+    import telegram_engine as tg
+    book = tg.format_actionable_playbook(3771.96, 3806.96, 3736.96, 3759.96,
+                                         -2.5, "CHOP_CONSOLIDATION", 0.5, synthetic=False)
+    assert "SYNTHETIC" not in book
+    assert "ACTIONABLE INSTITUTIONAL PLAYBOOK" in book
+
+
+def test_synthetic_warning_helper():
+    """synthetic_warning: empty when healthy, loud when synthetic."""
+    import telegram_engine as tg
+    assert tg.synthetic_warning({}) == ""
+    assert tg.synthetic_warning({"synthetic": False, "status": "HEALTHY"}) == ""
+    warn = tg.synthetic_warning({"synthetic": True, "status": "DEGRADED_SYNTHETIC"})
+    assert "SYNTHETIC LEVELS" in warn
+    assert "do NOT trade" in warn
+    # Status alone (no synthetic flag) is enough to warn.
+    assert "SYNTHETIC" in tg.synthetic_warning({"status": "DEGRADED_SYNTHETIC"})
+
+
+def test_reuse_note_appears_on_pulse():
+    """The reuse line PR #6 added must actually reach the sent card:
+    main() appends reuse_note() to the pulse, so compose the same way."""
+    import telegram_engine as tg
+    card = tg.format_original_radar_card(**_pulse_kwargs(), synthetic=False, corridor_valid=True)
+    card += tg.reuse_note({
+        "lse_levels_reused": True,
+        "lse_levels_as_of": "2026-12-07 10:00:00 UTC",
+        "lse_levels_age_minutes": 45.0,
+    })
+    assert "reused from 2026-12-07 10:00:00 UTC (45 min old)" in card
+    assert "not a fresh fetch" in card
+
+
+def test_lse_chain_http_error_names_status(monkeypatch):
+    """A 429 from LSE must raise naming the status, so the failure can
+    be recorded in the attempt log instead of vanishing as 'empty chain'."""
+    class FakeResp:
+        status_code = 429
+
+        def json(self):
+            return {"error": "Too Many Requests"}
+
+    monkeypatch.setattr(gex.requests, "get", lambda *a, **k: FakeResp())
+    with pytest.raises(ValueError, match="429"):
+        gex.fetch_lse_gld_chain("test-key")
+
+
+def test_chain_attempt_throttled_after_429_without_last_good(monkeypatch):
+    """The PR #6 gap: a synthetic file with a failed attempt 15 min ago
+    and no last-good levels — the chain must NOT be fetched again."""
+    import pathlib
+    _write_last_good(pathlib.Path(gex.OUTPUT_FILE), 15, synthetic=True,
+                     attempt_age_minutes=15, attempt_error="LSE chain HTTP 429")
+    _fake_gld_ticker(monkeypatch)
+    monkeypatch.setattr(gex, "LSE_API_KEY", "test-key")
+    monkeypatch.setattr(gex, "GEX_SOURCE", "hybrid")
+    monkeypatch.setattr(
+        gex.requests, "get",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("chain must not be fetched")),
+    )
+    out = gex.compute_options_gex(3880.0)
+    assert out["gex_source"] == "YFINANCE_BSM"
+    assert out["synthetic"] is False
+    # The attempt record survives: the next run throttles on it too.
+    assert "LSE chain HTTP 429" in (out.get("lse_chain_last_error") or "")
+    assert out.get("lse_chain_last_attempt_utc", "").endswith(" UTC")
+
+
+def test_chain_refetched_after_attempt_ttl(monkeypatch):
+    """Attempt 61 min ago: TTL expired, fetch the chain fresh and
+    record the new attempt."""
+    import pathlib
+    _write_last_good(pathlib.Path(gex.OUTPUT_FILE), 61, synthetic=True,
+                     attempt_age_minutes=61, attempt_error="LSE chain HTTP 429")
+    expiry = _fake_gld_ticker(monkeypatch)
+    _fake_lse_chain_rows(monkeypatch, expiry)
+    monkeypatch.setattr(gex, "LSE_API_KEY", "test-key")
+    monkeypatch.setattr(gex, "GEX_SOURCE", "hybrid")
+    out = gex.compute_options_gex(3880.0)
+    assert out["gex_source"] == "LSE_HYBRID"
+    assert out["lse_contracts_used"] == 6
+    assert out.get("lse_chain_last_error") is None
+    ts = gex._parse_levels_timestamp(out.get("lse_chain_last_attempt_utc"))
+    assert ts is not None
+    assert abs((datetime.now(timezone.utc) - ts).total_seconds()) < 300
+
+
+def test_failed_attempt_is_recorded(monkeypatch):
+    """No attempt on record and the hybrid 429s: fall back to yfinance
+    AND record the attempt, so the next 15-min run throttles."""
+    _fake_gld_ticker(monkeypatch)
+    monkeypatch.setattr(gex, "LSE_API_KEY", "test-key")
+    monkeypatch.setattr(gex, "GEX_SOURCE", "hybrid")
+    monkeypatch.setattr(
+        gex.requests, "get",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("429 Too Many Requests")),
+    )
+    out = gex.compute_options_gex(3880.0)
+    assert out["gex_source"] == "YFINANCE_BSM"
+    assert out["synthetic"] is False
+    assert "429" in (out.get("lse_chain_last_error") or "")
+    ts = gex._parse_levels_timestamp(out.get("lse_chain_last_attempt_utc"))
+    assert ts is not None
+    assert abs((datetime.now(timezone.utc) - ts).total_seconds()) < 300
+
+
+def test_main_persists_attempt_fields(monkeypatch, tmp_path):
+    """gex.main() writes the attempt record into the committed payload."""
+    import pathlib
+    _fake_gld_ticker(monkeypatch)
+    monkeypatch.setattr(gex, "LSE_API_KEY", "test-key")
+    monkeypatch.setattr(gex, "fetch_spot_gold", lambda: (3900.0, "LSE_INSTITUTIONAL"))
+    monkeypatch.setattr(
+        gex, "compute_volume_profile",
+        lambda spot: {"poc": 3900.0, "vah": 3915.0, "val": 3885.0, "profile_status": "CALCULATED"},
+    )
+    monkeypatch.setattr(
+        gex.requests, "get",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("429 Too Many Requests")),
+    )
+    gex.main()
+    payload = json.loads(pathlib.Path(gex.OUTPUT_FILE).read_text())
+    assert payload["gex_source"] == "YFINANCE_BSM"
+    assert "429" in (payload.get("lse_chain_last_error") or "")
+    assert payload.get("lse_chain_last_attempt_utc", "").endswith(" UTC")
+
+
+def test_load_last_chain_attempt_handles_old_files(monkeypatch, tmp_path):
+    """Pre-fix files have no attempt fields: attempt proceeds (None)."""
+    import pathlib
+    _write_last_good(pathlib.Path(gex.OUTPUT_FILE), 10, synthetic=True)
+    rec = gex._load_last_chain_attempt()
+    assert rec == {"lse_chain_last_attempt_utc": None, "lse_chain_last_error": None}
+    pathlib.Path(gex.OUTPUT_FILE).write_text("{not json")
+    rec = gex._load_last_chain_attempt()
+    assert rec == {"lse_chain_last_attempt_utc": None, "lse_chain_last_error": None}
