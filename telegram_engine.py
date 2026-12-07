@@ -88,6 +88,23 @@ def fetch_fred_yield() -> tuple:
     return None, "UNAVAILABLE"
 
 
+def reuse_note(gex_data: dict) -> str:
+    """One honest line when GEX levels were reused, else empty.
+
+    The radar card and /levels must never present reused levels as a
+    fresh fetch: the line names the original compute time and the age.
+    """
+    if not gex_data.get("lse_levels_reused"):
+        return ""
+    as_of = gex_data.get("lse_levels_as_of") or "unknown time"
+    age = gex_data.get("lse_levels_age_minutes")
+    age_txt = f"{age:.0f} min old" if age is not None else "age unknown"
+    return (
+        f"\n♻️ <b>Levels reused from {as_of} ({age_txt}) — LSE chain "
+        f"throttled / rate-limited, not a fresh fetch.</b>"
+    )
+
+
 def handle_all_telegram_commands(gex_data: dict, kronos_data: dict):
     """Processes interactive commands sent by the authorized user.
 
@@ -137,6 +154,7 @@ def handle_all_telegram_commands(gex_data: dict, kronos_data: dict):
             )
             if gex_data.get("synthetic"):
                 reply += "\n⚠️ <b>Levels are SYNTHETIC estimates, not live data.</b>"
+            reply += reuse_note(gex_data)
             send_tg_msg(reply)
 
         # Command: /pause
@@ -388,6 +406,7 @@ def main():
         call_wall, put_wall, gamma_flip,
         call_dist, put_dist, sync_time
     )
+    original_pulse += reuse_note(data)
     send_tg_msg(original_pulse)
 
     # 2. Send detailed actionable playbook with Kronos momentum bias

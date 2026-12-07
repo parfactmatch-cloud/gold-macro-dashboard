@@ -45,6 +45,21 @@ LSE_API_BASE = "https://download.londonstrategicedge.com/v3"
 LSE_WS_URL = "wss://data-ws.londonstrategicedge.com"
 RISK_FREE_RATE = 0.045
 
+# LSE chain throttle: the GLD chain is ~3 HTTP requests per run
+# (2500-row pages over ~7,000 contracts) and the sync runs every
+# 15 min, so an unthrottled engine hits the chain endpoint ~96x/day.
+# LSE's free tier rate-limits the chain endpoint anyway — 7 Dec 2026
+# the hybrid path failed with 429 "Too Many Requests. Rate limited."
+# even though the documented 60 calls/min was never approached — so
+# the chain is fetched at most once an hour and last-good LSE levels
+# are reused between fetches instead of falling back to invented
+# synthetic levels. Spot keeps the 15-min cadence (it works).
+LSE_CHAIN_TTL_SECONDS = int(os.getenv("LSE_CHAIN_TTL_SECONDS", "3600"))
+# A reused wall must eventually age out: after this long without a
+# fresh LSE fetch, fall through to the yfinance BSM path rather than
+# keep serving a day-old wall as if it were live.
+LSE_REUSE_MAX_AGE_SECONDS = int(os.getenv("LSE_REUSE_MAX_AGE_SECONDS", "21600"))
+
 
 # =====================================================================
 # 1. SPOT INGESTION HIERARCHY
@@ -521,18 +536,96 @@ def _compute_options_gex_yfinance(spot_xau: float) -> dict:
         }
 
 
-def compute_options_gex(spot_xau: float) -> dict:
-    """Hybrid first, pure yfinance second, flagged synthetic last.
+def _parse_levels_timestamp(value) -> datetime | None:
+    """Parse a gex_levels.json timestamp_utc ("... UTC"), or None."""
+    try:
+        return datetime.strptime(str(value), "%Y-%m-%d %H:%M:%S UTC").replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
 
-    GEX_SOURCE=hybrid (default) tries LSE GLD gamma + yfinance OI; any
-    failure falls back to the original yfinance BSM path so a bad LSE
-    call never invents levels. GEX_SOURCE=yfinance skips LSE entirely.
+
+def _load_last_good_lse_levels(now: datetime | None = None) -> dict | None:
+    """Last-good LSE levels from the committed gex_levels.json on disk.
+
+    The sync commits gex_levels.json every run, so the previous run's
+    levels are sitting in the checkout. Returns the level fields plus
+    staleness metadata, or None when the file is missing, unparseable,
+    not from an LSE hybrid run (fresh or reused), synthetic, or older
+    than LSE_REUSE_MAX_AGE_SECONDS. The age is always measured from
+    the original fresh computation (lse_levels_as_of), never reset by
+    a reuse — otherwise reuse could extend a stale wall forever.
+    Never raises.
+    """
+    try:
+        now = now or datetime.now(timezone.utc)
+        with open(OUTPUT_FILE, "r") as f:
+            data = json.load(f)
+        if data.get("gex_source") not in ("LSE_HYBRID", "LSE_HYBRID_REUSED"):
+            return None
+        if data.get("synthetic"):
+            return None
+        as_of = data.get("lse_levels_as_of") or data.get("timestamp_utc")
+        ts = _parse_levels_timestamp(as_of)
+        if ts is None:
+            return None
+        age_s = (now - ts).total_seconds()
+        if age_s < 0 or age_s > LSE_REUSE_MAX_AGE_SECONDS:
+            return None
+        out = {
+            k: data[k]
+            for k in (
+                "gld_close", "conv_ratio", "call_wall_xau", "put_wall_xau",
+                "gamma_flip_xau", "net_dex_m", "net_gamma_regime",
+                "gamma_blast_active", "lse_contracts_used", "lse_gamma_contracts",
+            )
+            if k in data
+        }
+        out.update({
+            "synthetic": False,
+            "gex_source": "LSE_HYBRID_REUSED",
+            "gex_gamma_source": "LSE",
+            "gex_oi_source": "YFINANCE",
+            "lse_levels_reused": True,
+            "lse_levels_as_of": as_of,
+            "lse_levels_age_minutes": round(age_s / 60.0, 1),
+        })
+        return out
+    except Exception:
+        return None
+
+
+def compute_options_gex(spot_xau: float) -> dict:
+    """Hybrid first, last-good reuse second, yfinance BSM third,
+    flagged synthetic last.
+
+    GEX_SOURCE=hybrid (default) tries LSE GLD gamma + yfinance OI.
+    The chain is throttled: when the committed gex_levels.json
+    already holds LSE levels computed within LSE_CHAIN_TTL_SECONDS
+    (default 1h), those are reused and the chain is not fetched at
+    all. On any hybrid failure (including LSE's 429 rate limit),
+    last-good levels within LSE_REUSE_MAX_AGE_SECONDS are reused
+    before the yfinance path, so a rate limit never invents
+    synthetic levels while real ones exist. GEX_SOURCE=yfinance
+    skips LSE entirely.
     """
     if GEX_SOURCE != "yfinance" and LSE_API_KEY:
+        last_good = _load_last_good_lse_levels()
+        if last_good is not None and last_good["lse_levels_age_minutes"] * 60.0 <= LSE_CHAIN_TTL_SECONDS:
+            logger.info(
+                "[GEX] Reusing LSE levels from %s (%.1f min old); chain fetch throttled",
+                last_good["lse_levels_as_of"], last_good["lse_levels_age_minutes"],
+            )
+            return last_good
         try:
             return _compute_options_gex_hybrid(spot_xau)
         except Exception as exc:
-            logger.warning("[GEX] Hybrid LSE path failed (%s); falling back to yfinance BSM", exc)
+            logger.warning("[GEX] Hybrid LSE path failed (%s); trying last-good levels", exc)
+            if last_good is not None:
+                logger.info(
+                    "[GEX] Reusing LSE levels from %s (%.1f min old) after hybrid failure",
+                    last_good["lse_levels_as_of"], last_good["lse_levels_age_minutes"],
+                )
+                return last_good
     return _compute_options_gex_yfinance(spot_xau)
 
 
@@ -595,6 +688,13 @@ def main():
         "gex_oi_source": gex_data.get("gex_oi_source", "YFINANCE"),
         "lse_contracts_used": gex_data.get("lse_contracts_used", 0),
         "lse_gamma_contracts": gex_data.get("lse_gamma_contracts", 0),
+        # Reuse honesty: when the walls below were not freshly fetched,
+        # say so — with the original compute time and the age — so the
+        # Telegram card and the paper engine can tell reused real
+        # levels from fresh ones. False/None on a fresh fetch.
+        "lse_levels_reused": bool(gex_data.get("lse_levels_reused")),
+        "lse_levels_as_of": gex_data.get("lse_levels_as_of"),
+        "lse_levels_age_minutes": gex_data.get("lse_levels_age_minutes"),
         "call_distance_telemetry": f"Call: +${call_dist:.2f}",
         "put_distance_telemetry": f"Put: -${put_dist:.2f}",
         "is_corridor_valid": not synthetic,
