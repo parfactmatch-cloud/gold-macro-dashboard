@@ -535,3 +535,254 @@ def test_lse_chain_paginates_in_2500_row_pages(monkeypatch):
     rows = gex.fetch_lse_gld_chain("test-key")
     assert calls == [2500, 2500]
     assert len(rows) == 2501
+
+
+# ---------------------------------------------------------------- (m) LSE chain throttle + last-good reuse
+# 7 Dec 2026: LSE's free tier rate-limits the GLD chain endpoint (429
+# "Too Many Requests") when the 15-min sync fetches it ~96x/day, even
+# though the key is valid (no 401) and spot works. The chain is now
+# fetched at most once an hour and last-good LSE levels are reused
+# between fetches / on failure instead of inventing synthetic levels.
+@pytest.fixture(autouse=True)
+def _isolate_gex_output_file(tmp_path, monkeypatch):
+    """The throttle reads gex_levels.json from disk; keep every test off
+    the real checkout file so results never depend on repo state."""
+    monkeypatch.setattr(gex, "OUTPUT_FILE", str(tmp_path / "gex_levels.json"))
+
+
+def _write_last_good(path, ts_age_minutes, source="LSE_HYBRID", as_of_age_minutes=None, synthetic=False):
+    """A gex_levels.json as a previous sync run would have committed it.
+
+    timestamp_utc is ts_age_minutes old; for a REUSED file, as_of_age_minutes
+    is the age of the original fresh computation (the clock that matters).
+    """
+    now = datetime.now(timezone.utc)
+    data = {
+        "timestamp_utc": (now - timedelta(minutes=ts_age_minutes)).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "status": "HEALTHY",
+        "synthetic": synthetic,
+        "data_source": "LSE_INSTITUTIONAL",
+        "spot_xau": 3880.0,
+        "gld_close": 355.0,
+        "conv_ratio": 10.94,
+        "call_wall_xau": 3930.0,
+        "put_wall_xau": 3820.0,
+        "gamma_flip_xau": 3870.0,
+        "net_dex_m": 1.2,
+        "net_gamma_regime": "LONG_GAMMA_MEAN_REVERT",
+        "gamma_blast_active": False,
+        "gex_source": source,
+        "gex_gamma_source": "LSE",
+        "gex_oi_source": "YFINANCE",
+        "lse_contracts_used": 6,
+        "lse_gamma_contracts": 6,
+    }
+    if as_of_age_minutes is not None:
+        data["lse_levels_reused"] = True
+        data["lse_levels_as_of"] = (now - timedelta(minutes=as_of_age_minutes)).strftime("%Y-%m-%d %H:%M:%S UTC")
+        data["lse_levels_age_minutes"] = float(as_of_age_minutes)
+    path.write_text(json.dumps(data))
+    return data
+
+
+def _fake_lse_chain_rows(monkeypatch, expiry):
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"contracts": 6, "data": [
+                {"expiry": expiry, "strike": s, "contract_type": k,
+                 "gamma": 0.02, "delta": 0.5 if k == "call" else -0.5, "iv": 0.20, "dte": 32}
+                for s in (350.0, 355.0, 360.0) for k in ("call", "put")
+            ]}
+
+    monkeypatch.setattr(gex.requests, "get", lambda *a, **k: FakeResp())
+
+
+def test_lse_chain_throttled_within_one_hour(monkeypatch):
+    """Levels computed 15 min ago: no chain fetch at all, reuse them."""
+    import pathlib
+    _write_last_good(pathlib.Path(gex.OUTPUT_FILE), 15)
+    monkeypatch.setattr(gex, "LSE_API_KEY", "test-key")
+    monkeypatch.setattr(gex, "GEX_SOURCE", "hybrid")
+    monkeypatch.setattr(
+        gex.requests, "get",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("chain must not be fetched")),
+    )
+    out = gex.compute_options_gex(3880.0)
+    assert out["gex_source"] == "LSE_HYBRID_REUSED"
+    assert out["lse_levels_reused"] is True
+    assert 14.0 <= out["lse_levels_age_minutes"] <= 16.0
+    assert out["call_wall_xau"] == 3930.0
+    assert out["synthetic"] is False
+
+
+def test_lse_chain_refetched_after_ttl(monkeypatch):
+    """Levels 61 min old: the TTL expired, fetch the chain fresh."""
+    import pathlib
+    _write_last_good(pathlib.Path(gex.OUTPUT_FILE), 61)
+    expiry = _fake_gld_ticker(monkeypatch)
+    _fake_lse_chain_rows(monkeypatch, expiry)
+    monkeypatch.setattr(gex, "LSE_API_KEY", "test-key")
+    monkeypatch.setattr(gex, "GEX_SOURCE", "hybrid")
+    out = gex.compute_options_gex(3880.0)
+    assert out["gex_source"] == "LSE_HYBRID"
+    assert out["lse_contracts_used"] == 6
+    assert out.get("lse_levels_reused") is not True
+
+
+def test_lse_429_reuses_last_good(monkeypatch):
+    """Hybrid fails with the 7 Dec rate-limit error, levels 3h old:
+    reuse them (within the 6h max age) instead of going synthetic."""
+    import pathlib
+    _write_last_good(pathlib.Path(gex.OUTPUT_FILE), 180)
+    _fake_gld_ticker(monkeypatch)
+    monkeypatch.setattr(gex, "LSE_API_KEY", "test-key")
+    monkeypatch.setattr(gex, "GEX_SOURCE", "hybrid")
+    monkeypatch.setattr(
+        gex.requests, "get",
+        lambda *a, **k: (_ for _ in ()).throw(
+            RuntimeError("429 Too Many Requests. Rate limited. Try after a while.")),
+    )
+    out = gex.compute_options_gex(3880.0)
+    assert out["gex_source"] == "LSE_HYBRID_REUSED"
+    assert out["lse_levels_reused"] is True
+    assert 179.0 <= out["lse_levels_age_minutes"] <= 181.0
+    assert out["call_wall_xau"] == 3930.0
+    assert out["synthetic"] is False
+
+
+def test_lse_failure_without_last_good_falls_back_to_yfinance(monkeypatch):
+    """No last-good file on disk (fresh checkout): 429 -> yfinance BSM."""
+    _fake_gld_ticker(monkeypatch)
+    monkeypatch.setattr(gex, "LSE_API_KEY", "test-key")
+    monkeypatch.setattr(gex, "GEX_SOURCE", "hybrid")
+    monkeypatch.setattr(
+        gex.requests, "get",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("429 Too Many Requests")),
+    )
+    out = gex.compute_options_gex(3880.0)
+    assert out["gex_source"] == "YFINANCE_BSM"
+    assert out["synthetic"] is False
+
+
+def test_lse_failure_without_last_good_or_yfinance_goes_synthetic(monkeypatch):
+    """No last-good file and Yahoo dead too: synthetic, honestly flagged."""
+    class DeadTicker:
+        def __init__(self, *a, **k):
+            pass
+
+        def history(self, *a, **k):
+            raise RuntimeError("no network in tests")
+
+    monkeypatch.setattr(gex.yf, "Ticker", DeadTicker)
+    monkeypatch.setattr(gex, "LSE_API_KEY", "test-key")
+    monkeypatch.setattr(gex, "GEX_SOURCE", "hybrid")
+    monkeypatch.setattr(
+        gex.requests, "get",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("429 Too Many Requests")),
+    )
+    out = gex.compute_options_gex(3880.0)
+    assert out["synthetic"] is True
+    assert out["gex_source"] == "SYNTHETIC_FALLBACK"
+    assert out["call_wall_xau"] == 3915.0  # spot + 35
+
+
+def test_reuse_does_not_reset_clock(monkeypatch):
+    """A REUSED file's age is measured from the original fresh compute,
+    not from the reuse run's timestamp — otherwise reuse could extend
+    a stale wall forever."""
+    import pathlib
+    path = pathlib.Path(gex.OUTPUT_FILE)
+    # Reuse run wrote this 5 min ago, but the levels were computed 50 min ago.
+    _write_last_good(path, ts_age_minutes=5, source="LSE_HYBRID_REUSED", as_of_age_minutes=50)
+    out = gex._load_last_good_lse_levels()
+    assert out is not None
+    assert 49.0 <= out["lse_levels_age_minutes"] <= 51.0
+    assert out["lse_levels_as_of"].endswith(" UTC")
+    # 5h-old levels are still reusable; 7h-old levels are not (6h cap).
+    _write_last_good(path, ts_age_minutes=300, source="LSE_HYBRID_REUSED", as_of_age_minutes=300)
+    assert gex._load_last_good_lse_levels() is not None
+    _write_last_good(path, ts_age_minutes=420, source="LSE_HYBRID_REUSED", as_of_age_minutes=420)
+    assert gex._load_last_good_lse_levels() is None
+
+
+def test_load_last_good_uses_fake_clock(monkeypatch):
+    """The loader takes an explicit now so tests don't depend on wall time."""
+    import pathlib
+    path = pathlib.Path(gex.OUTPUT_FILE)
+    _write_last_good(path, ts_age_minutes=30)
+    fixed = datetime.now(timezone.utc)
+    out = gex._load_last_good_lse_levels(now=fixed)
+    assert out is not None
+    assert 29.0 <= out["lse_levels_age_minutes"] <= 31.0
+    # Same file, "now" 5h later: still within the 6h reuse cap.
+    out = gex._load_last_good_lse_levels(now=fixed + timedelta(hours=5))
+    assert out is not None
+    assert 329.0 <= out["lse_levels_age_minutes"] <= 331.0
+    out = gex._load_last_good_lse_levels(now=fixed + timedelta(hours=7))
+    assert out is None
+
+
+def test_malformed_last_good_file_ignored(monkeypatch):
+    """Garbage on disk must never crash the engine or fake a reuse."""
+    import pathlib
+    pathlib.Path(gex.OUTPUT_FILE).write_text("{not json")
+    _fake_gld_ticker(monkeypatch)
+    monkeypatch.setattr(gex, "LSE_API_KEY", "test-key")
+    monkeypatch.setattr(gex, "GEX_SOURCE", "hybrid")
+    monkeypatch.setattr(
+        gex.requests, "get",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("429 Too Many Requests")),
+    )
+    out = gex.compute_options_gex(3880.0)
+    assert out["gex_source"] == "YFINANCE_BSM"
+
+
+def test_synthetic_file_is_never_reused(monkeypatch):
+    """A committed SYNTHETIC_FALLBACK file is not 'last-good'."""
+    import pathlib
+    _write_last_good(pathlib.Path(gex.OUTPUT_FILE), 10, synthetic=True)
+    assert gex._load_last_good_lse_levels() is None
+
+
+def test_main_spot_stays_fresh_while_levels_reused(monkeypatch):
+    """Spot keeps the 15-min cadence even when the chain is throttled:
+    fresh LSE spot in, reused walls out, staleness recorded."""
+    import pathlib
+    _write_last_good(pathlib.Path(gex.OUTPUT_FILE), 15)
+    monkeypatch.setattr(gex, "LSE_API_KEY", "test-key")
+    monkeypatch.setattr(gex, "fetch_spot_gold", lambda: (3900.0, "LSE_INSTITUTIONAL"))
+    monkeypatch.setattr(
+        gex, "compute_volume_profile",
+        lambda spot: {"poc": 3900.0, "vah": 3915.0, "val": 3885.0, "profile_status": "CALCULATED"},
+    )
+    monkeypatch.setattr(
+        gex.requests, "get",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("chain must not be fetched")),
+    )
+    gex.main()
+    payload = json.loads(pathlib.Path(gex.OUTPUT_FILE).read_text())
+    assert payload["spot_xau"] == 3900.0
+    assert payload["data_source"] == "LSE_INSTITUTIONAL"
+    assert payload["gex_source"] == "LSE_HYBRID_REUSED"
+    assert payload["lse_levels_reused"] is True
+    assert payload["lse_levels_as_of"] is not None
+    assert 14.0 <= payload["lse_levels_age_minutes"] <= 16.0
+    assert payload["status"] == "HEALTHY"
+    assert payload["synthetic"] is False
+
+
+def test_reuse_note():
+    """The Telegram staleness line: empty when fresh, explicit when reused."""
+    import telegram_engine as tg
+    assert tg.reuse_note({}) == ""
+    assert tg.reuse_note({"lse_levels_reused": False}) == ""
+    note = tg.reuse_note({
+        "lse_levels_reused": True,
+        "lse_levels_as_of": "2026-12-07 10:00:00 UTC",
+        "lse_levels_age_minutes": 45.0,
+    })
+    assert "2026-12-07 10:00:00 UTC" in note
+    assert "45 min old" in note
+    assert "not a fresh fetch" in note
