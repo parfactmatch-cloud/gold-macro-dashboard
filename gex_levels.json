@@ -1,14 +1,14 @@
 {
-  "timestamp_utc": "2026-12-07 07:20:41 UTC",
+  "timestamp_utc": "2026-12-07 07:35:44 UTC",
   "status": "DEGRADED_SYNTHETIC",
   "synthetic": true,
   "data_source": "LSE_INSTITUTIONAL",
-  "spot_xau": 3764.45,
-  "gld_close": 344.1,
+  "spot_xau": 3770.79,
+  "gld_close": 344.68,
   "conv_ratio": 10.94,
-  "call_wall_xau": 3799.45,
-  "put_wall_xau": 3729.45,
-  "gamma_flip_xau": 3752.45,
+  "call_wall_xau": 3805.79,
+  "put_wall_xau": 3735.79,
+  "gamma_flip_xau": 3758.79,
   "net_dex_m": -2.5,
   "net_gamma_regime": "LONG_GAMMA_MEAN_REVERT",
   "gamma_blast_active": false,
@@ -21,11 +21,11 @@
   "put_distance_telemetry": "Put: -$35.00",
   "is_corridor_valid": false,
   "order_flow": {
-    "session_poc": 3764.45,
-    "session_vah": 3779.45,
-    "session_val": 3749.45,
-    "profile_status": "SYNTHETIC_ESTIMATE",
-    "absorption_bias": "VALUE_ACCEPTED"
+    "session_poc": 3791.5,
+    "session_vah": 3799.5,
+    "session_val": 3783.5,
+    "profile_status": "CALCULATED",
+    "absorption_bias": "BULLISH_ABSORPTION"
   },
   "lse_telemetry": {
     "lse_status": "ONLINE",
