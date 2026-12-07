@@ -289,8 +289,10 @@ def fetch_lse_gld_chain(api_key: str) -> list | None:
             timeout=15,
         )
         if res.status_code != 200:
-            logger.warning("[GEX] LSE chain HTTP %s", res.status_code)
-            return None
+            # Raise (don't return None): the caller records the failure
+            # reason, so the next run can tell a 429 rate limit from an
+            # empty chain instead of re-fetching blindly every 15 min.
+            raise ValueError(f"LSE chain HTTP {res.status_code}")
         payload = res.json()
         batch = payload if isinstance(payload, list) else (
             payload.get("rows") or payload.get("data") or []
@@ -544,6 +546,43 @@ def _parse_levels_timestamp(value) -> datetime | None:
         return None
 
 
+def _fmt_attempt_ts(dt: datetime) -> str:
+    """Format a datetime the way gex_levels.json timestamps are written."""
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _load_last_chain_attempt() -> dict:
+    """The last LSE chain fetch attempt, from the committed gex_levels.json.
+
+    The sync commits this file every run, so it is the only cross-run
+    state a fresh Actions runner can see. Returns
+    {"lse_chain_last_attempt_utc": <str|None>,
+     "lse_chain_last_error": <str|None>} — both None when no attempt
+    was ever recorded. Never raises.
+
+    Why this exists: PR #6 throttled the chain by reusing last-good
+    levels, but _load_last_good_lse_levels() returns None for a
+    synthetic file — and this repo had never stored a successful LSE
+    fetch (lse_levels_as_of is null). So with nothing to reuse, every
+    15-min run re-fetched the chain (~288 requests/day) straight into
+    LSE's 429. Recording the attempt lets a failed fetch throttle the
+    next runs too, so the chain is genuinely fetched at most once per
+    LSE_CHAIN_TTL_SECONDS (default 1h) whether the last attempt
+    succeeded or failed.
+    """
+    try:
+        with open(OUTPUT_FILE, "r") as f:
+            data = json.load(f)
+        if _parse_levels_timestamp(data.get("lse_chain_last_attempt_utc")) is None:
+            return {"lse_chain_last_attempt_utc": None, "lse_chain_last_error": None}
+        return {
+            "lse_chain_last_attempt_utc": data.get("lse_chain_last_attempt_utc"),
+            "lse_chain_last_error": data.get("lse_chain_last_error"),
+        }
+    except Exception:
+        return {"lse_chain_last_attempt_utc": None, "lse_chain_last_error": None}
+
+
 def _load_last_good_lse_levels(now: datetime | None = None) -> dict | None:
     """Last-good LSE levels from the committed gex_levels.json on disk.
 
@@ -577,6 +616,9 @@ def _load_last_good_lse_levels(now: datetime | None = None) -> dict | None:
                 "gld_close", "conv_ratio", "call_wall_xau", "put_wall_xau",
                 "gamma_flip_xau", "net_dex_m", "net_gamma_regime",
                 "gamma_blast_active", "lse_contracts_used", "lse_gamma_contracts",
+                # Carry the attempt record forward: a reuse makes no new
+                # attempt, so the last real attempt stays on record.
+                "lse_chain_last_attempt_utc", "lse_chain_last_error",
             )
             if k in data
         }
@@ -602,22 +644,47 @@ def compute_options_gex(spot_xau: float) -> dict:
     The chain is throttled: when the committed gex_levels.json
     already holds LSE levels computed within LSE_CHAIN_TTL_SECONDS
     (default 1h), those are reused and the chain is not fetched at
-    all. On any hybrid failure (including LSE's 429 rate limit),
-    last-good levels within LSE_REUSE_MAX_AGE_SECONDS are reused
-    before the yfinance path, so a rate limit never invents
-    synthetic levels while real ones exist. GEX_SOURCE=yfinance
-    skips LSE entirely.
+    all. The throttle ALSO covers the case PR #6 missed: when no
+    LSE levels were ever stored (lse_levels_as_of is null) the
+    reuse path returns None, so without an attempt record every
+    15-min run re-fetched the chain and LSE answered 429. The last
+    fetch attempt (time + error) is now recorded in the committed
+    gex_levels.json, so a failed attempt throttles the next runs
+    for LSE_CHAIN_TTL_SECONDS too — the chain is genuinely fetched
+    at most once an hour, success or failure. On any hybrid failure
+    (including LSE's 429 rate limit), last-good levels within
+    LSE_REUSE_MAX_AGE_SECONDS are reused before the yfinance path,
+    so a rate limit never invents synthetic levels while real ones
+    exist. GEX_SOURCE=yfinance skips LSE entirely.
     """
+    now = datetime.now(timezone.utc)
+    prev_attempt = _load_last_chain_attempt()
     if GEX_SOURCE != "yfinance" and LSE_API_KEY:
-        last_good = _load_last_good_lse_levels()
+        last_good = _load_last_good_lse_levels(now)
         if last_good is not None and last_good["lse_levels_age_minutes"] * 60.0 <= LSE_CHAIN_TTL_SECONDS:
             logger.info(
                 "[GEX] Reusing LSE levels from %s (%.1f min old); chain fetch throttled",
                 last_good["lse_levels_as_of"], last_good["lse_levels_age_minutes"],
             )
             return last_good
+        attempt_ts = _parse_levels_timestamp(prev_attempt.get("lse_chain_last_attempt_utc"))
+        attempt_age_s = (now - attempt_ts).total_seconds() if attempt_ts is not None else None
+        if attempt_age_s is not None and 0 <= attempt_age_s < LSE_CHAIN_TTL_SECONDS:
+            logger.info(
+                "[GEX] Chain fetch throttled: last attempt %s (%s); skipping LSE fetch",
+                prev_attempt.get("lse_chain_last_attempt_utc"),
+                prev_attempt.get("lse_chain_last_error"),
+            )
+            out = _compute_options_gex_yfinance(spot_xau)
+            out.update(prev_attempt)
+            return out
         try:
-            return _compute_options_gex_hybrid(spot_xau)
+            out = _compute_options_gex_hybrid(spot_xau)
+            out.update({
+                "lse_chain_last_attempt_utc": _fmt_attempt_ts(now),
+                "lse_chain_last_error": None,
+            })
+            return out
         except Exception as exc:
             logger.warning("[GEX] Hybrid LSE path failed (%s); trying last-good levels", exc)
             if last_good is not None:
@@ -626,7 +693,15 @@ def compute_options_gex(spot_xau: float) -> dict:
                     last_good["lse_levels_as_of"], last_good["lse_levels_age_minutes"],
                 )
                 return last_good
-    return _compute_options_gex_yfinance(spot_xau)
+            out = _compute_options_gex_yfinance(spot_xau)
+            out.update({
+                "lse_chain_last_attempt_utc": _fmt_attempt_ts(now),
+                "lse_chain_last_error": str(exc)[:120],
+            })
+            return out
+    out = _compute_options_gex_yfinance(spot_xau)
+    out.update(prev_attempt)
+    return out
 
 
 # =====================================================================
@@ -695,6 +770,13 @@ def main():
         "lse_levels_reused": bool(gex_data.get("lse_levels_reused")),
         "lse_levels_as_of": gex_data.get("lse_levels_as_of"),
         "lse_levels_age_minutes": gex_data.get("lse_levels_age_minutes"),
+        # Attempt honesty: when the LSE chain was last fetched and why
+        # it last failed (e.g. "LSE chain HTTP 429"). The next run
+        # reads this to throttle its own fetch — it is the only
+        # cross-run state a fresh Actions runner can see. None when
+        # no chain fetch was ever attempted.
+        "lse_chain_last_attempt_utc": gex_data.get("lse_chain_last_attempt_utc"),
+        "lse_chain_last_error": gex_data.get("lse_chain_last_error"),
         "call_distance_telemetry": f"Call: +${call_dist:.2f}",
         "put_distance_telemetry": f"Put: -${put_dist:.2f}",
         "is_corridor_valid": not synthetic,
