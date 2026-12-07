@@ -105,6 +105,27 @@ def reuse_note(gex_data: dict) -> str:
     )
 
 
+# 7 Dec 2026: the radar card printed synthetic walls as institutional
+# levels (every number .96 — all spot ± round offsets) with
+# "Data Core: LSE_INSTITUTIONAL" and "CORRIDOR CLEAR", and the
+# playbook derived entry/SL/TP from those invented walls. The card
+# and the playbook must warn loudly whenever the levels are synthetic.
+SYNTHETIC_CARD_WARNING = (
+    "⚠️ <b>SYNTHETIC LEVELS — NOT LIVE DATA.</b>\n"
+    "Walls / flip / DEX / regime below are spot ± fixed offsets "
+    "(call +$35, put −$35, flip −$12, DEX −2.5M), not real dealer "
+    "gamma. Spot is live; do NOT trade off these levels."
+)
+
+
+def synthetic_warning(gex_data: dict) -> str:
+    """Prominent warning when the levels are synthetic estimates,
+    else empty. Used by the radar card and the playbook."""
+    if not (gex_data.get("synthetic") or gex_data.get("status") == "DEGRADED_SYNTHETIC"):
+        return ""
+    return "\n" + SYNTHETIC_CARD_WARNING
+
+
 def handle_all_telegram_commands(gex_data: dict, kronos_data: dict):
     """Processes interactive commands sent by the authorized user.
 
@@ -261,17 +282,36 @@ def handle_all_telegram_commands(gex_data: dict, kronos_data: dict):
 def format_original_radar_card(spot: float, data_source: str, us10y: float, yield_bias: str,
                                regime_str: str, dex: float, dex_color: str, dex_label: str,
                                call_wall: float, put_wall: float, gamma_flip: float,
-                               call_dist: float, put_dist: float, sync_time: str) -> str:
-    """Original untouched format as previously received."""
+                               call_dist: float, put_dist: float, sync_time: str,
+                               synthetic: bool = False, corridor_valid: bool = True) -> str:
+    """Original untouched format as previously received.
+
+    Honesty rules (7 Dec 2026): when synthetic, the card must say so
+    up front, the Data Core line must NOT claim LSE_INSTITUTIONAL
+    for invented levels (spot is the only live LSE value), and
+    CORRIDOR CLEAR must never print when the corridor is invalid.
+    """
     yield_line = (
         f"🏛 <b>US10Y Yield</b>: {us10y:.2f}% 🔴 {yield_bias}"
         if us10y is not None
         else "🏛 <b>US10Y Yield</b>: unavailable (FRED key missing or fetch failed)"
     )
+    data_core_line = (
+        f"🏛 <b>Data Core</b>: SYNTHETIC (spot via {data_source})"
+        if synthetic else
+        f"🏛 <b>Data Core</b>: {data_source}"
+    )
+    corridor_line = (
+        f"🟢 <b>CORRIDOR CLEAR</b>: Spot inside boundaries (Call: +${call_dist:.2f} | Put: +${put_dist:.2f})"
+        if corridor_valid and not synthetic else
+        "🔴 <b>CORRIDOR NOT VALID</b>: levels are synthetic estimates — no real corridor"
+    )
+    warning_block = f"\n{SYNTHETIC_CARD_WARNING}\n" if synthetic else ""
     return (
         f"📡 <b>INSTITUTIONAL MARKET RADAR PULSE</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🏛 <b>Data Core</b>: {data_source}\n"
+        f"{warning_block}"
+        f"{data_core_line}\n"
         f"💵 <b>Live Spot/Futures</b>: ${spot:.2f}\n"
         f"{yield_line}\n"
         f"⚡ <b>Dealer Regime</b>: {regime_str}\n"
@@ -283,13 +323,19 @@ def format_original_radar_card(spot: float, data_source: str, us10y: float, yiel
         f"• <b>Gamma Neutral Flip</b>: ${gamma_flip:.2f}\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"🛡️ <b>Corridor Telemetry</b>:\n"
-        f"🟢 <b>CORRIDOR CLEAR</b>: Spot inside boundaries (Call: +${call_dist:.2f} | Put: +${put_dist:.2f})\n"
+        f"{corridor_line}\n"
         f"⏰ <b>Synced</b>: {sync_time}"
     )
 
 
-def format_actionable_playbook(spot: float, call_wall: float, put_wall: float, gamma_flip: float, dex: float, kronos_regime: str, kronos_prob: float) -> str:
-    """Actionable breakdown explaining how to trade the current pulse."""
+def format_actionable_playbook(spot: float, call_wall: float, put_wall: float, gamma_flip: float, dex: float, kronos_regime: str, kronos_prob: float, synthetic: bool = False) -> str:
+    """Actionable breakdown explaining how to trade the current pulse.
+
+    When synthetic, the entry/SL/TP numbers are arithmetic on spot ±
+    fixed offsets, not real gamma walls — the playbook says so in its
+    title and carries the warning, instead of presenting itself as
+    an institutional setup.
+    """
     call_dist = call_wall - spot
     put_dist = spot - put_wall
 
@@ -310,9 +356,20 @@ def format_actionable_playbook(spot: float, call_wall: float, put_wall: float, g
     long_sl = round(put_wall - 12.0, 2)
     long_tp = round(gamma_flip if spot < gamma_flip else call_wall - 20.0, 2)
 
+    title = (
+        "🎯 <b>PLAYBOOK — SYNTHETIC LEVELS, DO NOT TRADE</b>"
+        if synthetic else
+        "🎯 <b>ACTIONABLE INSTITUTIONAL PLAYBOOK</b>"
+    )
+    warning_block = (
+        f"\n{SYNTHETIC_CARD_WARNING}\n"
+        if synthetic else ""
+    )
+
     return (
-        f"🎯 <b>ACTIONABLE INSTITUTIONAL PLAYBOOK</b>\n"
+        f"{title}\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"{warning_block}"
         f"📍 <b>Tactical Zone</b>: <code>{zone}</code>\n"
         f"🧠 <b>Kronos Momentum Bias</b>: <code>{kronos_regime} ({kronos_prob*100:.1f}%)</code>\n"
         f"💡 <b>Execution Strategy</b>:\n"
@@ -399,18 +456,25 @@ def main():
     call_dist = round(call_wall - spot, 2)
     put_dist = round(spot - put_wall, 2)
 
+    # Honesty flags for the card: synthetic levels must be labelled as
+    # such, and CORRIDOR CLEAR must never print when the corridor is
+    # invalid. Spot is the only value that stays live in both cases.
+    synthetic = bool(data.get("synthetic") or data.get("status") == "DEGRADED_SYNTHETIC")
+    corridor_valid = bool(data.get("is_corridor_valid", not synthetic))
+
     # 1. Send untouched original pulse card first
     original_pulse = format_original_radar_card(
         spot, data_source, us10y_yield, yield_bias,
         regime_str, dex, dex_color, dex_label,
         call_wall, put_wall, gamma_flip,
-        call_dist, put_dist, sync_time
+        call_dist, put_dist, sync_time,
+        synthetic=synthetic, corridor_valid=corridor_valid,
     )
     original_pulse += reuse_note(data)
     send_tg_msg(original_pulse)
 
     # 2. Send detailed actionable playbook with Kronos momentum bias
-    playbook = format_actionable_playbook(spot, call_wall, put_wall, gamma_flip, dex, kronos_regime, kronos_prob)
+    playbook = format_actionable_playbook(spot, call_wall, put_wall, gamma_flip, dex, kronos_regime, kronos_prob, synthetic=synthetic)
     send_tg_msg(playbook)
 
     logger.info("[TG ENGINE] Radar Pulse, Playbook, Kronos monitors, and Command Dispatch executed.")
