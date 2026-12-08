@@ -996,3 +996,261 @@ def test_load_last_chain_attempt_handles_old_files(monkeypatch, tmp_path):
     pathlib.Path(gex.OUTPUT_FILE).write_text("{not json")
     rec = gex._load_last_chain_attempt()
     assert rec == {"lse_chain_last_attempt_utc": None, "lse_chain_last_error": None}
+
+
+# ---------------------------------------------------------------- (o) Accurate LSE hybrid data filters
+# 8 Dec 2026: the hybrid failed two ways with no diagnosable trace —
+# (a) "No strikes processed from LSE hybrid" (01:26 UTC) with every
+# strike silently rejected, and (b) "Too Many Requests. Rate limited.
+# Try after a while." recorded as an LSE chain failure even though
+# that exact string is yfinance's YFRateLimitError — a Yahoo-side
+# failure that never touched LSE, yet burned the LSE throttle.
+# The hybrid now validates each strike against named rules, never
+# treats a missing field as zero, logs the per-run breakdown as
+# lse_filter_report, and only records an LSE attempt when the LSE
+# fetch was actually attempted.
+def _near_expiry(days=10):
+    return (datetime.now(timezone.utc).date() + timedelta(days=days)).isoformat()
+
+
+def _valid_lse_row(expiry, strike, kind="call", **over):
+    row = {"expiry": expiry, "strike": strike, "contract_type": kind,
+           "gamma": 0.02, "delta": 0.6 if kind == "call" else -0.4,
+           "iv": 0.20, "dte": 10}
+    row.update(over)
+    return row
+
+
+def _fake_lse_rows(monkeypatch, rows):
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"contracts": len(rows), "data": rows}
+
+    monkeypatch.setattr(gex.requests, "get", lambda *a, **k: FakeResp())
+
+
+def _fake_gld_ticker_oi(monkeypatch, expiry, oi_by_key):
+    """GLD ticker whose option_chain returns OI from oi_by_key[(kind, strike)];
+    strikes are 350/355/360 on both sides (absent key = OI 1000)."""
+    class FakeChain:
+        def __init__(self, strikes):
+            self.calls = pd.DataFrame(
+                {"strike": strikes,
+                 "openInterest": [oi_by_key.get(("call", s), 1000) for s in strikes],
+                 "impliedVolatility": [0.20] * len(strikes)})
+            self.puts = pd.DataFrame(
+                {"strike": strikes,
+                 "openInterest": [oi_by_key.get(("put", s), 1000) for s in strikes],
+                 "impliedVolatility": [0.20] * len(strikes)})
+
+    class FakeTicker:
+        def __init__(self, *a, **k):
+            pass
+
+        def history(self, *a, **k):
+            return pd.DataFrame({"Close": [355.0, 355.0]})
+
+        @property
+        def options(self):
+            return [expiry]
+
+        def option_chain(self, exp):
+            return FakeChain([350.0, 355.0, 360.0])
+
+    monkeypatch.setattr(gex.yf, "Ticker", FakeTicker)
+    return expiry
+
+
+def _six_valid_rows(expiry):
+    return [
+        _valid_lse_row(expiry, 350.0, "call", gamma=0.02, delta=0.6),
+        _valid_lse_row(expiry, 355.0, "call", gamma=0.03, delta=0.5),
+        _valid_lse_row(expiry, 360.0, "call", gamma=0.01, delta=0.4),
+        _valid_lse_row(expiry, 350.0, "put", gamma=0.02, delta=-0.4),
+        _valid_lse_row(expiry, 355.0, "put", gamma=0.03, delta=-0.5),
+        _valid_lse_row(expiry, 360.0, "put", gamma=0.01, delta=-0.6),
+    ]
+
+
+def test_filter_rejects_each_bad_strike_for_the_right_reason(monkeypatch):
+    """One bad row per rule: each is counted under its own reason and
+    the six valid rows still produce hybrid levels."""
+    expiry = _fake_gld_ticker(monkeypatch, _near_expiry())
+    monkeypatch.setattr(gex, "LSE_API_KEY", "test-key")
+    monkeypatch.setattr(gex, "GEX_SOURCE", "hybrid")
+    bad = [
+        _valid_lse_row(expiry, 350.0, "call"),  # strike key deleted below -> missing
+        _valid_lse_row(expiry, 355.0, "call", iv=None),
+        _valid_lse_row(expiry, 360.0, "call", iv=0.005),
+        _valid_lse_row(expiry, 350.0, "put", contract_type="future"),
+        _valid_lse_row(expiry, 500.0, "call"),
+        _valid_lse_row(expiry, 365.0, "call"),  # in band, Yahoo lists no such strike
+    ]
+    del bad[0]["strike"]
+    _fake_lse_rows(monkeypatch, _six_valid_rows(expiry) + bad)
+    out = gex.compute_options_gex(3880.0)
+    assert out["gex_source"] == "LSE_HYBRID"
+    assert out["lse_contracts_used"] == 6
+    rep = out["lse_filter_report"]
+    assert rep["received"] == 12
+    assert rep["used"] == 6
+    assert rep["rejected"] == {
+        "strike_missing": 1, "iv_missing": 1, "iv_too_low": 1,
+        "kind_unknown": 1, "strike_out_of_band": 1, "oi_not_listed": 1,
+    }
+
+
+def test_filter_oi_zero_is_not_the_same_as_oi_missing(monkeypatch):
+    """Yahoo lists the 350 call with OI 0: rejected as zero, not as
+    not-listed; the other five valid rows still count."""
+    expiry = _fake_gld_ticker_oi(monkeypatch, _near_expiry(), {("call", 350.0): 0})
+    monkeypatch.setattr(gex, "LSE_API_KEY", "test-key")
+    monkeypatch.setattr(gex, "GEX_SOURCE", "hybrid")
+    _fake_lse_rows(monkeypatch, _six_valid_rows(expiry))
+    out = gex.compute_options_gex(3880.0)
+    assert out["gex_source"] == "LSE_HYBRID"
+    assert out["lse_contracts_used"] == 5
+    rep = out["lse_filter_report"]
+    assert rep["rejected"] == {"oi_zero_or_negative": 1}
+    assert "oi_not_listed" not in rep["rejected"]
+
+
+def test_filter_expiry_beyond_first_four_rejected(monkeypatch):
+    """Five valid expiries: only the first four are considered; the
+    fifth expiry's rows are rejected, not silently dropped."""
+    expiries = [_near_expiry(d) for d in (5, 10, 15, 20, 25)]
+    _fake_gld_ticker(monkeypatch, expiries[0])
+    monkeypatch.setattr(gex, "LSE_API_KEY", "test-key")
+    monkeypatch.setattr(gex, "GEX_SOURCE", "hybrid")
+    rows = []
+    for exp in expiries:
+        rows.append(_valid_lse_row(exp, 355.0, "call"))
+        rows.append(_valid_lse_row(exp, 355.0, "put"))
+    _fake_lse_rows(monkeypatch, rows)
+    out = gex.compute_options_gex(3880.0)
+    assert out["gex_source"] == "LSE_HYBRID"
+    assert out["lse_contracts_used"] == 8
+    rep = out["lse_filter_report"]
+    assert rep["rejected"] == {"expiry_not_in_first_four": 2}
+    assert rep["expiries_considered"] == expiries[:4]
+
+
+def test_filter_gamma_and_delta_fallbacks_are_counted(monkeypatch):
+    """A row with no LSE gamma/delta still counts, via BSM — but the
+    report says so instead of hiding the fallback."""
+    expiry = _fake_gld_ticker(monkeypatch, _near_expiry())
+    monkeypatch.setattr(gex, "LSE_API_KEY", "test-key")
+    monkeypatch.setattr(gex, "GEX_SOURCE", "hybrid")
+    rows = _six_valid_rows(expiry)
+    rows[1]["gamma"] = None
+    rows[1]["delta"] = None
+    _fake_lse_rows(monkeypatch, rows)
+    out = gex.compute_options_gex(3880.0)
+    assert out["gex_source"] == "LSE_HYBRID"
+    assert out["lse_contracts_used"] == 6
+    assert out["lse_gamma_contracts"] == 5
+    rep = out["lse_filter_report"]
+    assert rep["gamma_bsm_fallback"] == 1
+    assert rep["delta_bsm_fallback"] == 1
+
+
+def test_filter_all_rejected_falls_back_with_breakdown(monkeypatch):
+    """The 01:26 UTC case, replayed: every strike rejected (IV missing)
+    -> yfinance fallback AND the breakdown survives in the out dict."""
+    expiry = _fake_gld_ticker(monkeypatch, _near_expiry())
+    monkeypatch.setattr(gex, "LSE_API_KEY", "test-key")
+    monkeypatch.setattr(gex, "GEX_SOURCE", "hybrid")
+    rows = [_valid_lse_row(expiry, s, k, iv=None)
+            for s in (350.0, 355.0, 360.0) for k in ("call", "put")]
+    _fake_lse_rows(monkeypatch, rows)
+    out = gex.compute_options_gex(3880.0)
+    assert out["gex_source"] == "YFINANCE_BSM"
+    assert out["synthetic"] is False
+    rep = out["lse_filter_report"]
+    assert rep is not None
+    assert rep["received"] == 6
+    assert rep["used"] == 0
+    assert rep["rejected"] == {"iv_missing": 6}
+    assert "No strikes processed" in (rep["hybrid_error"] or "")
+    # The LSE fetch itself succeeded, so the attempt is recorded clean.
+    assert out.get("lse_chain_last_error") is None
+    ts = gex._parse_levels_timestamp(out.get("lse_chain_last_attempt_utc"))
+    assert ts is not None
+
+
+def test_filter_yahoo_rate_limit_is_not_blamed_on_lse(monkeypatch):
+    """yfinance's own rate-limit message must not be recorded as an LSE
+    chain attempt: the hybrid fails before any LSE fetch happens, so
+    the attempt record stays empty and the report names Yahoo."""
+    class FakeTicker:
+        def __init__(self, *a, **k):
+            pass
+
+        def history(self, *a, **k):
+            raise RuntimeError("Too Many Requests. Rate limited. Try after a while.")
+
+        @property
+        def options(self):
+            return []
+
+        def option_chain(self, exp):
+            raise RuntimeError("Too Many Requests. Rate limited. Try after a while.")
+
+    monkeypatch.setattr(gex.yf, "Ticker", FakeTicker)
+    monkeypatch.setattr(gex, "LSE_API_KEY", "test-key")
+    monkeypatch.setattr(gex, "GEX_SOURCE", "hybrid")
+    monkeypatch.setattr(
+        gex.requests, "get",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("LSE must not be fetched")),
+    )
+    out = gex.compute_options_gex(3880.0)
+    assert out["synthetic"] is True
+    assert out["gex_source"] == "SYNTHETIC_FALLBACK"
+    # No LSE attempt was made: nothing to record, nothing to throttle on.
+    assert out.get("lse_chain_last_attempt_utc") is None
+    assert out.get("lse_chain_last_error") is None
+    rep = out["lse_filter_report"]
+    assert rep is not None
+    assert rep["lse_fetch"] == "not_attempted"
+    assert rep["yahoo_history"] == "failed"
+    assert "Too Many Requests" in (rep["hybrid_error"] or "")
+
+
+def test_fresh_hybrid_success_sets_levels_as_of(monkeypatch):
+    """Before this fix lse_levels_as_of was only set by the reuse path,
+    so it stayed null forever. A fresh hybrid success stamps it now."""
+    expiry = _fake_gld_ticker(monkeypatch, _near_expiry())
+    _fake_lse_rows(monkeypatch, _six_valid_rows(expiry))
+    monkeypatch.setattr(gex, "LSE_API_KEY", "test-key")
+    monkeypatch.setattr(gex, "GEX_SOURCE", "hybrid")
+    out = gex.compute_options_gex(3880.0)
+    assert out["gex_source"] == "LSE_HYBRID"
+    ts = gex._parse_levels_timestamp(out.get("lse_levels_as_of"))
+    assert ts is not None
+    assert abs((datetime.now(timezone.utc) - ts).total_seconds()) < 300
+    assert out.get("lse_levels_age_minutes") == 0.0
+    assert out.get("lse_levels_reused") is False
+
+
+def test_main_persists_filter_report(monkeypatch, tmp_path):
+    """gex.main() writes the filter report into the committed payload."""
+    import pathlib
+    expiry = _fake_gld_ticker(monkeypatch, _near_expiry())
+    _fake_lse_rows(monkeypatch, _six_valid_rows(expiry))
+    monkeypatch.setattr(gex, "LSE_API_KEY", "test-key")
+    monkeypatch.setattr(gex, "fetch_spot_gold", lambda: (3900.0, "LSE_INSTITUTIONAL"))
+    monkeypatch.setattr(
+        gex, "compute_volume_profile",
+        lambda spot: {"poc": 3900.0, "vah": 3915.0, "val": 3885.0, "profile_status": "CALCULATED"},
+    )
+    gex.main()
+    payload = json.loads(pathlib.Path(gex.OUTPUT_FILE).read_text())
+    assert payload["gex_source"] == "LSE_HYBRID"
+    rep = payload.get("lse_filter_report")
+    assert rep is not None
+    assert rep["received"] == 6
+    assert rep["used"] == 6
+    assert rep["rejected"] == {}
+    assert payload.get("lse_levels_as_of", "").endswith(" UTC")
