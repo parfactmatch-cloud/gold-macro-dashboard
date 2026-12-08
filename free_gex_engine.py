@@ -308,121 +308,287 @@ def fetch_lse_gld_chain(api_key: str) -> list | None:
     return rows or None
 
 
-def _yfinance_oi_map(gld, expiries: list[str]) -> dict:
-    """(expiry, strike, 'call'/'put') -> open interest, from yfinance."""
+def _yfinance_oi_map(gld, expiries: list[str]) -> tuple[dict, list[str]]:
+    """(expiry, strike, 'call'/'put') -> open interest, from yfinance.
+
+    Returns (oi_map, failed_expiries). The map stores every FINITE open
+    interest, including 0 — so the caller can tell "strike not listed by
+    Yahoo" (key absent) from "listed with zero open interest" (0.0).
+    Missing or non-finite OI is not stored (counts as not listed).
+    An expiry whose option_chain call raises is listed in
+    failed_expiries instead of silently contributing nothing.
+    """
     oi_map: dict = {}
+    failed: list[str] = []
     for exp_date in expiries:
         try:
             chain = gld.option_chain(exp_date)
-        except Exception:
+        except Exception as exc:
+            logger.warning("[GEX] yfinance option_chain failed for %s: %s", exp_date, exc)
+            failed.append(exp_date)
             continue
         for kind, frame in (("call", chain.calls), ("put", chain.puts)):
             try:
                 for _, row in frame.iterrows():
-                    oi = float(row.get("openInterest", 0) or 0)
-                    if oi > 0:
-                        oi_map[(exp_date, float(row["strike"]), kind)] = oi
+                    try:
+                        oi = float(row.get("openInterest"))
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isnan(oi) or math.isinf(oi):
+                        continue
+                    try:
+                        strike = float(row["strike"])
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isnan(strike) or math.isinf(strike):
+                        continue
+                    oi_map[(exp_date, strike, kind)] = oi
             except Exception:
                 continue
-    return oi_map
+    return oi_map, failed
+
+
+# Rejection reasons for the LSE hybrid chain filter. Each is a deliberate
+# rule (see _compute_options_gex_hybrid); the per-run counts land in
+# lse_filter_report so a zero-strike run is diagnosable instead of silent.
+LSE_FILTER_REASONS = (
+    "expiry_missing_or_unparseable",
+    "expiry_out_of_window",
+    "expiry_not_in_first_four",
+    "kind_unknown",
+    "strike_missing",
+    "strike_invalid",
+    "strike_out_of_band",
+    "oi_not_listed",
+    "oi_zero_or_negative",
+    "iv_missing",
+    "iv_too_low",
+    "gex_not_finite",
+)
 
 
 def _compute_options_gex_hybrid(spot_xau: float) -> dict:
     """LSE gamma + yfinance OI. Raises on any failure so the caller can
-    fall back to the pure-yfinance BSM path instead of inventing levels."""
-    if not LSE_API_KEY:
-        raise ValueError("No LSE_API_KEY")
-    gld = yf.Ticker("GLD")
-    gld_hist = gld.history(period="2d")
-    if gld_hist.empty:
-        raise ValueError("No historical GLD quotes")
-    gld_spot = float(gld_hist["Close"].iloc[-1])
-    conv_ratio = spot_xau / gld_spot if gld_spot > 0 else 10.94
-    rows = fetch_lse_gld_chain(LSE_API_KEY)
-    if not rows:
-        raise ValueError("Empty LSE GLD chain")
-    today = datetime.now(timezone.utc).date()
-    valid_expiries: list[tuple[str, int]] = []
-    seen: set[str] = set()
-    for row in rows:
-        exp = _parse_lse_expiry(row.get("expiry"))
-        if not exp or exp in seen:
-            continue
+    fall back to the pure-yfinance BSM path instead of inventing levels.
+
+    Every strike passes through explicit, named validation rules (see
+    LSE_FILTER_REASONS). Missing data is never treated as zero: a missing
+    strike or IV is a rejection, never a 0. The per-run breakdown is
+    returned as lse_filter_report and, on failure, attached to the raised
+    exception so the caller can surface it in gex_levels.json.
+    """
+    report: dict = {
+        "received": 0,
+        "lse_fetch": "not_attempted",
+        "lse_fetch_error": None,
+        "yahoo_history": "not_attempted",
+        "yahoo_history_error": None,
+        "yahoo_oi": "not_attempted",
+        "yahoo_oi_failed_expiries": [],
+        "expiries_considered": [],
+        "rejected": {},
+        "used": 0,
+        "lse_gamma_used": 0,
+        "gamma_bsm_fallback": 0,
+        "delta_bsm_fallback": 0,
+        "hybrid_error": None,
+    }
+    lse_attempt: dict = {"utc": None, "error": None}
+
+    def reject(reason: str) -> None:
+        report["rejected"][reason] = report["rejected"].get(reason, 0) + 1
+
+    try:
+        if not LSE_API_KEY:
+            raise ValueError("No LSE_API_KEY")
+        gld = yf.Ticker("GLD")
         try:
-            d = datetime.strptime(exp, "%Y-%m-%d").date()
-        except Exception:
-            continue
-        dte = (d - today).days
-        if 0 < dte <= 45:
+            gld_hist = gld.history(period="2d")
+        except Exception as exc:
+            report["yahoo_history"] = "failed"
+            report["yahoo_history_error"] = str(exc)[:120]
+            raise
+        report["yahoo_history"] = "ok"
+        if gld_hist.empty:
+            raise ValueError("No historical GLD quotes")
+        gld_spot = float(gld_hist["Close"].iloc[-1])
+        if not math.isfinite(gld_spot) or gld_spot <= 0:
+            raise ValueError("No historical GLD quotes")
+        conv_ratio = spot_xau / gld_spot if gld_spot > 0 else 10.94
+        # --- LSE chain fetch (the only step that touches the LSE attempt record).
+        fetch_now = datetime.now(timezone.utc)
+        try:
+            rows = fetch_lse_gld_chain(LSE_API_KEY)
+            lse_attempt["utc"] = _fmt_attempt_ts(fetch_now)
+            lse_attempt["error"] = None
+            report["lse_fetch"] = "ok"
+        except Exception as exc:
+            lse_attempt["utc"] = _fmt_attempt_ts(fetch_now)
+            lse_attempt["error"] = str(exc)[:120]
+            report["lse_fetch"] = "failed"
+            report["lse_fetch_error"] = str(exc)[:120]
+            raise
+        if not rows:
+            raise ValueError("Empty LSE GLD chain")
+        report["received"] = len(rows)
+        today = datetime.now(timezone.utc).date()
+        valid_expiries: list[tuple[str, int]] = []
+        seen: set[str] = set()
+        for row in rows:
+            exp = _parse_lse_expiry(row.get("expiry"))
+            if not exp:
+                reject("expiry_missing_or_unparseable")
+                continue
+            try:
+                d = datetime.strptime(exp, "%Y-%m-%d").date()
+            except Exception:
+                reject("expiry_missing_or_unparseable")
+                continue
+            dte = (d - today).days
+            if not 0 < dte <= 45:
+                reject("expiry_out_of_window")
+                continue
+            if exp in seen:
+                continue
             valid_expiries.append((exp, dte))
             seen.add(exp)
-    valid_expiries.sort(key=lambda e: e[1])
-    if not valid_expiries:
-        raise ValueError("No LSE expiries within 45 DTE")
-    oi_map = _yfinance_oi_map(gld, [e for e, _ in valid_expiries[:4]])
-    if not oi_map:
-        raise ValueError("No yfinance open interest for LSE expiries")
-    lower_bound, upper_bound = gld_spot * 0.85, gld_spot * 1.15
-    strikes_data: dict = {}
-    used = 0
-    lse_gamma_used = 0
-    for row in rows:
-        exp = _parse_lse_expiry(row.get("expiry"))
-        if exp not in {e for e, _ in valid_expiries[:4]}:
-            continue
-        dte = dict(valid_expiries)[exp]
-        kind_raw = str(row.get("contract_type", "")).lower()
-        kind = "call" if kind_raw.startswith("c") else "put" if kind_raw.startswith("p") else None
-        if kind is None:
-            continue
-        k = float(row.get("strike") or 0)
-        if k < lower_bound or k > upper_bound:
-            continue
-        oi = oi_map.get((exp, k, kind))
-        if not oi:
-            continue
-        iv = float(row.get("iv") or 0)
-        if iv <= 0.01 or math.isnan(iv):
-            continue
-        t_years = max(dte / 365.0, 0.001)
-        gamma = row.get("gamma")
-        if gamma is not None and float(gamma) > 0 and not math.isnan(float(gamma)):
-            gamma = float(gamma)
-            d1 = (math.log(gld_spot / k) + (RISK_FREE_RATE + 0.5 * iv**2) * t_years) / (iv * math.sqrt(t_years))
-            lse_gamma_used += 1
-        else:
-            gamma, d1 = _bsm_gamma(gld_spot, k, iv, t_years)
-        gex = gamma * oi * 100 * (gld_spot**2) * 0.01
-        if math.isnan(gex):
-            continue
-        strikes_data.setdefault(k, {"call_gex": 0.0, "put_gex": 0.0, "delta_sum": 0.0})
-        # LSE delta is already signed (calls +, puts -), so use it as-is;
-        # only fall back to the BSM delta when LSE gives none.
-        delta = row.get("delta")
-        if delta is not None and not math.isnan(float(delta)):
-            delta_val = float(delta)
-        elif kind == "call":
-            delta_val = norm.cdf(d1)
-        else:
-            delta_val = norm.cdf(d1) - 1.0
-        if kind == "call":
-            strikes_data[k]["call_gex"] += gex
-        else:
-            strikes_data[k]["put_gex"] += gex
-        strikes_data[k]["delta_sum"] += delta_val * oi * 100
-        used += 1
-    if not strikes_data:
-        raise ValueError("No strikes processed from LSE hybrid")
-    out = _levels_from_strikes(strikes_data, spot_xau, gld_spot, conv_ratio)
-    out.update({
-        "gex_source": "LSE_HYBRID",
-        "gex_gamma_source": "LSE",
-        "gex_oi_source": "YFINANCE",
-        "lse_contracts_used": used,
-        "lse_gamma_contracts": lse_gamma_used,
-    })
-    logger.info("[GEX] Hybrid LSE gamma + yfinance OI: %d contracts, %d with LSE gamma", used, lse_gamma_used)
-    return out
+        valid_expiries.sort(key=lambda e: e[1])
+        if not valid_expiries:
+            raise ValueError("No LSE expiries within 45 DTE")
+        first_four = [e for e, _ in valid_expiries[:4]]
+        report["expiries_considered"] = first_four
+        oi_map, oi_failed = _yfinance_oi_map(gld, first_four)
+        report["yahoo_oi_failed_expiries"] = oi_failed
+        report["yahoo_oi"] = "failed" if oi_failed and not oi_map else ("ok" if oi_map else "empty")
+        if not oi_map:
+            raise ValueError("No yfinance open interest for LSE expiries")
+        lower_bound, upper_bound = gld_spot * 0.85, gld_spot * 1.15
+        strikes_data: dict = {}
+        used = 0
+        lse_gamma_used = 0
+        dte_by_exp = dict(valid_expiries)
+        first_four_set = set(first_four)
+        for row in rows:
+            exp = _parse_lse_expiry(row.get("expiry"))
+            if exp not in first_four_set:
+                # Expiry was missing/unparseable/out-of-window (counted in
+                # the scan above) or a valid expiry beyond the first four.
+                if exp and exp in dte_by_exp:
+                    reject("expiry_not_in_first_four")
+                continue
+            dte = dte_by_exp[exp]
+            kind_raw = str(row.get("contract_type", "") or "").lower()
+            kind = "call" if kind_raw.startswith("c") else "put" if kind_raw.startswith("p") else None
+            if kind is None:
+                reject("kind_unknown")
+                continue
+            raw_strike = row.get("strike")
+            if raw_strike is None:
+                reject("strike_missing")
+                continue
+            try:
+                k = float(raw_strike)
+            except (TypeError, ValueError):
+                reject("strike_invalid")
+                continue
+            if not math.isfinite(k):
+                reject("strike_invalid")
+                continue
+            if k < lower_bound or k > upper_bound:
+                reject("strike_out_of_band")
+                continue
+            oi = oi_map.get((exp, k, kind))
+            if oi is None:
+                reject("oi_not_listed")
+                continue
+            if oi <= 0:
+                reject("oi_zero_or_negative")
+                continue
+            raw_iv = row.get("iv")
+            if raw_iv is None:
+                reject("iv_missing")
+                continue
+            try:
+                iv = float(raw_iv)
+            except (TypeError, ValueError):
+                reject("iv_missing")
+                continue
+            if not math.isfinite(iv) or iv <= 0.01:
+                reject("iv_too_low")
+                continue
+            t_years = max(dte / 365.0, 0.001)
+            gamma = row.get("gamma")
+            if gamma is not None:
+                try:
+                    gamma_f = float(gamma)
+                except (TypeError, ValueError):
+                    gamma_f = None
+                if gamma_f is not None and math.isfinite(gamma_f) and gamma_f > 0:
+                    gamma = gamma_f
+                    d1 = (math.log(gld_spot / k) + (RISK_FREE_RATE + 0.5 * iv**2) * t_years) / (iv * math.sqrt(t_years))
+                    lse_gamma_used += 1
+                else:
+                    gamma, d1 = _bsm_gamma(gld_spot, k, iv, t_years)
+                    report["gamma_bsm_fallback"] += 1
+            else:
+                gamma, d1 = _bsm_gamma(gld_spot, k, iv, t_years)
+                report["gamma_bsm_fallback"] += 1
+            gex = gamma * oi * 100 * (gld_spot**2) * 0.01
+            if not math.isfinite(gex):
+                reject("gex_not_finite")
+                continue
+            strikes_data.setdefault(k, {"call_gex": 0.0, "put_gex": 0.0, "delta_sum": 0.0})
+            # LSE delta is already signed (calls +, puts -), so use it as-is;
+            # only fall back to the BSM delta when LSE gives none.
+            delta = row.get("delta")
+            if delta is not None:
+                try:
+                    delta_f = float(delta)
+                except (TypeError, ValueError):
+                    delta_f = None
+                if delta_f is not None and math.isfinite(delta_f):
+                    delta_val = delta_f
+                else:
+                    delta_val = norm.cdf(d1) if kind == "call" else norm.cdf(d1) - 1.0
+                    report["delta_bsm_fallback"] += 1
+            else:
+                delta_val = norm.cdf(d1) if kind == "call" else norm.cdf(d1) - 1.0
+                report["delta_bsm_fallback"] += 1
+            if kind == "call":
+                strikes_data[k]["call_gex"] += gex
+            else:
+                strikes_data[k]["put_gex"] += gex
+            strikes_data[k]["delta_sum"] += delta_val * oi * 100
+            used += 1
+        report["used"] = used
+        report["lse_gamma_used"] = lse_gamma_used
+        if not strikes_data:
+            logger.warning(
+                "[GEX] Hybrid processed 0 strikes: received=%d rejected=%s expiries=%s",
+                report["received"], report["rejected"], report["expiries_considered"],
+            )
+            raise ValueError("No strikes processed from LSE hybrid")
+        out = _levels_from_strikes(strikes_data, spot_xau, gld_spot, conv_ratio)
+        out.update({
+            "gex_source": "LSE_HYBRID",
+            "gex_gamma_source": "LSE",
+            "gex_oi_source": "YFINANCE",
+            "lse_contracts_used": used,
+            "lse_gamma_contracts": lse_gamma_used,
+            "lse_filter_report": report,
+        })
+        logger.info(
+            "[GEX] Hybrid LSE gamma + yfinance OI: %d contracts, %d with LSE gamma "
+            "(received=%d, rejected=%s)",
+            used, lse_gamma_used, report["received"], report["rejected"],
+        )
+        return out
+    except Exception as exc:
+        report["hybrid_error"] = str(exc)[:200]
+        exc.filter_report = report  # type: ignore[attr-defined]
+        exc.lse_attempt_utc = lse_attempt["utc"]  # type: ignore[attr-defined]
+        exc.lse_attempt_error = lse_attempt["error"]  # type: ignore[attr-defined]
+        raise
 
 
 
@@ -651,8 +817,11 @@ def compute_options_gex(spot_xau: float) -> dict:
     fetch attempt (time + error) is now recorded in the committed
     gex_levels.json, so a failed attempt throttles the next runs
     for LSE_CHAIN_TTL_SECONDS too — the chain is genuinely fetched
-    at most once an hour, success or failure. On any hybrid failure
-    (including LSE's 429 rate limit), last-good levels within
+    at most once an hour, success or failure. The attempt record
+    only moves when the LSE fetch was actually attempted: a
+    Yahoo-side failure (history/OI) leaves the previous attempt
+    on record instead of blaming LSE for Yahoo's rate limit.
+    On any hybrid failure (including LSE's 429 rate limit), last-good levels within
     LSE_REUSE_MAX_AGE_SECONDS are reused before the yfinance path,
     so a rate limit never invents synthetic levels while real ones
     exist. GEX_SOURCE=yfinance skips LSE entirely.
@@ -683,6 +852,12 @@ def compute_options_gex(spot_xau: float) -> dict:
             out.update({
                 "lse_chain_last_attempt_utc": _fmt_attempt_ts(now),
                 "lse_chain_last_error": None,
+                # A fresh hybrid success stamps its own computation time.
+                # (Before this fix lse_levels_as_of was only ever set by
+                # the reuse path, so it stayed null forever.)
+                "lse_levels_as_of": _fmt_attempt_ts(now),
+                "lse_levels_age_minutes": 0.0,
+                "lse_levels_reused": False,
             })
             return out
         except Exception as exc:
@@ -692,12 +867,25 @@ def compute_options_gex(spot_xau: float) -> dict:
                     "[GEX] Reusing LSE levels from %s (%.1f min old) after hybrid failure",
                     last_good["lse_levels_as_of"], last_good["lse_levels_age_minutes"],
                 )
+                last_good["lse_filter_report"] = getattr(exc, "filter_report", None)
                 return last_good
+            # Attribute the attempt honestly: only a fetch the hybrid
+            # actually attempted updates the record. A Yahoo-side failure
+            # (history/OI — e.g. yfinance's own rate limit, whose message
+            # is "Too Many Requests. Rate limited. Try after a while.")
+            # never touched LSE, so the previous attempt record carries
+            # forward unchanged instead of blaming LSE for Yahoo's 429.
+            attempt_utc = getattr(exc, "lse_attempt_utc", None)
+            if attempt_utc is not None:
+                attempt = {
+                    "lse_chain_last_attempt_utc": attempt_utc,
+                    "lse_chain_last_error": getattr(exc, "lse_attempt_error", None),
+                }
+            else:
+                attempt = prev_attempt
             out = _compute_options_gex_yfinance(spot_xau)
-            out.update({
-                "lse_chain_last_attempt_utc": _fmt_attempt_ts(now),
-                "lse_chain_last_error": str(exc)[:120],
-            })
+            out.update(attempt)
+            out["lse_filter_report"] = getattr(exc, "filter_report", None)
             return out
     out = _compute_options_gex_yfinance(spot_xau)
     out.update(prev_attempt)
@@ -777,6 +965,11 @@ def main():
         # no chain fetch was ever attempted.
         "lse_chain_last_attempt_utc": gex_data.get("lse_chain_last_attempt_utc"),
         "lse_chain_last_error": gex_data.get("lse_chain_last_error"),
+        # Filter honesty: the per-run breakdown of the LSE hybrid
+        # chain filter (strikes received vs accepted, rejections by
+        # reason, which leg failed if any). Null when the hybrid
+        # never ran this run (throttled / yfinance-only mode).
+        "lse_filter_report": gex_data.get("lse_filter_report"),
         "call_distance_telemetry": f"Call: +${call_dist:.2f}",
         "put_distance_telemetry": f"Put: -${put_dist:.2f}",
         "is_corridor_valid": not synthetic,
