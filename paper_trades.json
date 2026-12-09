@@ -1,23 +1,23 @@
 {
-  "balance": 9687.335300000002,
+  "balance": 9744.215300000002,
   "active_trade": {
     "trade_id": "JEV-1796853058",
     "side": "SELL",
     "entry_price": 3836.33,
-    "units": 8.55,
+    "units": 4.27,
     "initial_risk": 8.5,
     "atr_buffer": 8.5,
     "order_flow_flow": "NEUTRAL (IR 1.0) | CVD: NONE",
-    "sl": 3844.83,
+    "sl": 3836.33,
     "tp": 3784.5,
     "rr": 6.1,
     "reason": "CONFLUENCE_CALL_WALL_VAH_EXHAUSTION",
     "kronos_score": "NEUTRAL (0.50)",
     "lbma_phase": "CONTINUOUS_TRADING",
     "be_locked": false,
-    "partial_taken": false,
+    "partial_taken": true,
     "opened_at": "21:50 UTC",
-    "partial_pnl": 0.0
+    "partial_pnl": 56.88
   },
   "closed_trades": [
     {
@@ -343,6 +343,6 @@
   "daily": {
     "date": "2026-12-09",
     "trades_opened": 1,
-    "daily_pnl": -73.18
+    "daily_pnl": -16.3
   }
 }
