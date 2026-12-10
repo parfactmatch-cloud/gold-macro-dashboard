@@ -1,6 +1,24 @@
 {
   "balance": 9890.965300000002,
-  "active_trade": null,
+  "active_trade": {
+    "trade_id": "JEV-1796941254",
+    "side": "BUY",
+    "entry_price": 3680.98,
+    "units": 0.76,
+    "initial_risk": 97.11000000000013,
+    "atr_buffer": 8.5,
+    "order_flow_flow": "NEUTRAL (IR 1.0) | CVD: NONE",
+    "sl": 3583.87,
+    "tp": 3818.5,
+    "rr": 1.42,
+    "reason": "CONFLUENCE_PUT_WALL_VAL_ABSORPTION",
+    "kronos_score": "NEUTRAL (0.50)",
+    "lbma_phase": "CONTINUOUS_TRADING",
+    "be_locked": false,
+    "partial_taken": false,
+    "opened_at": "22:20 UTC",
+    "partial_pnl": 0.0
+  },
   "closed_trades": [
     {
       "trade_id": "JEV-1791763283",
@@ -368,7 +386,7 @@
   "last_update_id": 21400139,
   "daily": {
     "date": "2026-12-10",
-    "trades_opened": 1,
+    "trades_opened": 2,
     "daily_pnl": 146.75
   }
 }
