@@ -1,24 +1,6 @@
 {
-  "balance": 9965.525300000001,
-  "active_trade": {
-    "trade_id": "JEV-1796916952",
-    "side": "BUY",
-    "entry_price": 3736.89,
-    "units": 1.7,
-    "initial_risk": 43.85999999999967,
-    "atr_buffer": 17.23,
-    "order_flow_flow": "TWO_WAY_AUCTION_BALANCED (IR 1.02) | CVD: BULLISH_ABSORPTION_DIV",
-    "sl": 3693.03,
-    "tp": 3818.5,
-    "rr": 1.86,
-    "reason": "CONFLUENCE_PUT_WALL_VAL_ABSORPTION_CVD_ABSORBED",
-    "kronos_score": "NEUTRAL (0.50)",
-    "lbma_phase": "CONTINUOUS_TRADING",
-    "be_locked": false,
-    "partial_taken": false,
-    "opened_at": "15:35 UTC",
-    "partial_pnl": 0.0
-  },
+  "balance": 9890.965300000002,
+  "active_trade": null,
   "closed_trades": [
     {
       "trade_id": "JEV-1791763283",
@@ -359,12 +341,34 @@
       "exit_price": 3778.18,
       "pnl": 278.19,
       "exit_reason": "TARGET_HIT_POC"
+    },
+    {
+      "trade_id": "JEV-1796916952",
+      "side": "BUY",
+      "entry_price": 3736.89,
+      "units": 1.7,
+      "initial_risk": 43.85999999999967,
+      "atr_buffer": 17.23,
+      "order_flow_flow": "TWO_WAY_AUCTION_BALANCED (IR 1.02) | CVD: BULLISH_ABSORPTION_DIV",
+      "sl": 3693.03,
+      "tp": 3818.5,
+      "rr": 1.86,
+      "reason": "CONFLUENCE_PUT_WALL_VAL_ABSORPTION_CVD_ABSORBED",
+      "kronos_score": "NEUTRAL (0.50)",
+      "lbma_phase": "CONTINUOUS_TRADING",
+      "be_locked": false,
+      "partial_taken": false,
+      "opened_at": "15:35 UTC",
+      "partial_pnl": 0.0,
+      "exit_price": 3691.1,
+      "pnl": -74.56,
+      "exit_reason": "STOP_LOSS_HIT"
     }
   ],
   "last_update_id": 21400139,
   "daily": {
     "date": "2026-12-10",
     "trades_opened": 1,
-    "daily_pnl": 221.31
+    "daily_pnl": 146.75
   }
 }
