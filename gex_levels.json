@@ -1,5 +1,5 @@
 {
-  "timestamp_utc": "2026-12-12 01:35:49 UTC",
+  "timestamp_utc": "2026-12-12 01:50:46 UTC",
   "status": "DEGRADED_SYNTHETIC",
   "synthetic": true,
   "data_source": "LSE_INSTITUTIONAL",
@@ -26,8 +26,8 @@
     "received": 0,
     "lse_fetch": "not_attempted",
     "lse_fetch_error": null,
-    "yahoo_history": "failed",
-    "yahoo_history_error": "Too Many Requests. Rate limited. Try after a while.",
+    "yahoo_history": "ok",
+    "yahoo_history_error": null,
     "yahoo_oi": "not_attempted",
     "yahoo_oi_failed_expiries": [],
     "expiries_considered": [],
@@ -36,17 +36,17 @@
     "lse_gamma_used": 0,
     "gamma_bsm_fallback": 0,
     "delta_bsm_fallback": 0,
-    "hybrid_error": "Too Many Requests. Rate limited. Try after a while."
+    "hybrid_error": "No historical GLD quotes"
   },
   "call_distance_telemetry": "Call: +$35.00",
   "put_distance_telemetry": "Put: -$35.00",
   "is_corridor_valid": false,
   "order_flow": {
-    "session_poc": 3729.24,
-    "session_vah": 3744.24,
-    "session_val": 3714.24,
-    "profile_status": "SYNTHETIC_ESTIMATE",
-    "absorption_bias": "VALUE_ACCEPTED"
+    "session_poc": 3714.5,
+    "session_vah": 3722.5,
+    "session_val": 3706.5,
+    "profile_status": "CALCULATED",
+    "absorption_bias": "BEARISH_EXHAUSTION"
   },
   "lse_telemetry": {
     "lse_status": "ONLINE",
