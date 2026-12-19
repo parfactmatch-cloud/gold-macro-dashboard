@@ -1,5 +1,5 @@
 {
-  "timestamp_utc": "2026-12-19 06:20:53 UTC",
+  "timestamp_utc": "2026-12-19 06:37:11 UTC",
   "status": "DEGRADED_SYNTHETIC",
   "synthetic": true,
   "data_source": "LSE_INSTITUTIONAL",
@@ -20,32 +20,44 @@
   "lse_levels_reused": false,
   "lse_levels_as_of": null,
   "lse_levels_age_minutes": null,
-  "lse_chain_last_attempt_utc": "2026-12-19 05:20:37 UTC",
+  "lse_chain_last_attempt_utc": "2026-12-19 06:37:03 UTC",
   "lse_chain_last_error": null,
   "lse_filter_report": {
-    "received": 0,
-    "lse_fetch": "not_attempted",
+    "received": 6652,
+    "lse_fetch": "ok",
     "lse_fetch_error": null,
-    "yahoo_history": "failed",
-    "yahoo_history_error": "Too Many Requests. Rate limited. Try after a while.",
-    "yahoo_oi": "not_attempted",
-    "yahoo_oi_failed_expiries": [],
-    "expiries_considered": [],
-    "rejected": {},
+    "yahoo_history": "ok",
+    "yahoo_history_error": null,
+    "yahoo_oi": "failed",
+    "yahoo_oi_failed_expiries": [
+      "2026-12-21",
+      "2026-12-22",
+      "2026-12-23",
+      "2026-12-24"
+    ],
+    "expiries_considered": [
+      "2026-12-21",
+      "2026-12-22",
+      "2026-12-23",
+      "2026-12-24"
+    ],
+    "rejected": {
+      "expiry_out_of_window": 3266
+    },
     "used": 0,
     "lse_gamma_used": 0,
     "gamma_bsm_fallback": 0,
     "delta_bsm_fallback": 0,
-    "hybrid_error": "Too Many Requests. Rate limited. Try after a while."
+    "hybrid_error": "No yfinance open interest for LSE expiries"
   },
   "call_distance_telemetry": "Call: +$35.00",
   "put_distance_telemetry": "Put: -$35.00",
   "is_corridor_valid": false,
   "order_flow": {
-    "session_poc": 3655.24,
-    "session_vah": 3670.24,
-    "session_val": 3640.24,
-    "profile_status": "SYNTHETIC_ESTIMATE",
+    "session_poc": 3671.5,
+    "session_vah": 3679.5,
+    "session_val": 3654.0,
+    "profile_status": "CALCULATED",
     "absorption_bias": "VALUE_ACCEPTED"
   },
   "lse_telemetry": {
