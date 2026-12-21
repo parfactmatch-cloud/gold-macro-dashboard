@@ -1,9 +1,9 @@
 {
-  "timestamp_utc": "2026-12-21 00:21:02 UTC",
+  "timestamp_utc": "2026-12-21 00:35:59 UTC",
   "status": "HEALTHY",
   "synthetic": false,
   "data_source": "LSE_INSTITUTIONAL",
-  "spot_xau": 3676.2,
+  "spot_xau": 3680.91,
   "gld_close": 333.99,
   "conv_ratio": 10.9823,
   "call_wall_xau": 3843.82,
@@ -19,19 +19,19 @@
   "lse_gamma_contracts": 372,
   "lse_levels_reused": true,
   "lse_levels_as_of": "2026-12-21 00:06:05 UTC",
-  "lse_levels_age_minutes": 15.0,
+  "lse_levels_age_minutes": 29.9,
   "lse_chain_last_attempt_utc": "2026-12-21 00:06:05 UTC",
   "lse_chain_last_error": null,
   "lse_filter_report": null,
-  "call_distance_telemetry": "Call: +$167.62",
-  "put_distance_telemetry": "Put: -$52.03",
+  "call_distance_telemetry": "Call: +$162.91",
+  "put_distance_telemetry": "Put: -$56.74",
   "is_corridor_valid": true,
   "order_flow": {
     "session_poc": 3685.5,
     "session_vah": 3693.5,
     "session_val": 3677.5,
     "profile_status": "CALCULATED",
-    "absorption_bias": "BULLISH_ABSORPTION"
+    "absorption_bias": "VALUE_ACCEPTED"
   },
   "lse_telemetry": {
     "lse_status": "ONLINE",
