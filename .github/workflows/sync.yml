@@ -29,6 +29,12 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          # Fetch the tip of main when the job actually starts, not the
+          # SHA that triggered the run: a run queued behind the previous
+          # one would otherwise start from a stale base and its telemetry
+          # push gets rejected as non-fast-forward.
+          ref: main
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -84,15 +90,21 @@ jobs:
           python telegram_engine.py
 
       - name: Pull Latest Changes
-        # The old step did `git stash; git pull --rebase; git stash pop`,
-        # which can conflict with or discard the state files this run
-        # just wrote. Stage the generated state first and let rebase
-        # auto-stash it; abort cleanly instead of popping over conflicts.
+        # The state files are fully regenerated every run, so never merge
+        # or rebase them: fetch the latest main and reset HEAD onto it
+        # (keeping this run's freshly written files), then stage them.
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          # The state files are fully regenerated every run, so never merge
+          # or rebase them: move HEAD to the latest main (keeping this
+          # run's freshly written files in the working tree), then stage
+          # them on top. The old pull --rebase conflicted on these
+          # always-changing JSONs whenever a queued run started from a
+          # stale base, aborted, and the push was then rejected.
+          git reset --mixed origin/main
           git add gex_levels.json paper_trades.json kronos_signal.json kronos_state.json lbma_status.json news_status.json bot_control.json 2>/dev/null || true
-          git -c rebase.autoStash=true pull --rebase origin main || git rebase --abort
 
       - name: Commit and Push Clean Telemetry
         uses: stefanzweifel/git-auto-commit-action@v4
