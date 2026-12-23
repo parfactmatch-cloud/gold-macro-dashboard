@@ -1,9 +1,9 @@
 {
-  "timestamp_utc": "2026-12-23 05:06:31 UTC",
+  "timestamp_utc": "2026-12-23 05:20:59 UTC",
   "kronos_status": "ACTIVE_EVALUATION",
   "model": "momentum_sigmoid_10bar",
   "predicted_regime": "BEARISH_EXPANSION",
-  "bullish_probability": 0.24,
-  "bearish_probability": 0.76,
+  "bullish_probability": 0.28,
+  "bearish_probability": 0.72,
   "gatekeeper_approved": true
 }
