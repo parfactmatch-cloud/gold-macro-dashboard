@@ -1,24 +1,6 @@
 {
-  "balance": 10015.975300000002,
-  "active_trade": {
-    "trade_id": "JEV-1798685462",
-    "side": "SELL",
-    "entry_price": 3550.61,
-    "units": 4.42,
-    "initial_risk": 16.980000000000018,
-    "atr_buffer": 8.5,
-    "order_flow_flow": "NEUTRAL (IR 1.0) | CVD: NONE",
-    "sl": 3567.59,
-    "tp": 3520.86,
-    "rr": 1.75,
-    "reason": "SHORT_GAMMA_WALL_BREAKDOWN_EXPANSION",
-    "kronos_score": "NEUTRAL (0.50)",
-    "lbma_phase": "CONTINUOUS_TRADING",
-    "be_locked": false,
-    "partial_taken": false,
-    "opened_at": "02:51 UTC",
-    "partial_pnl": 0.0
-  },
+  "balance": 9940.925300000003,
+  "active_trade": null,
   "closed_trades": [
     {
       "trade_id": "JEV-1791763283",
@@ -535,12 +517,34 @@
       "exit_price": 3505.93,
       "pnl": 118.53,
       "exit_reason": "TARGET_HIT_POC"
+    },
+    {
+      "trade_id": "JEV-1798685462",
+      "side": "SELL",
+      "entry_price": 3550.61,
+      "units": 4.42,
+      "initial_risk": 16.980000000000018,
+      "atr_buffer": 8.5,
+      "order_flow_flow": "NEUTRAL (IR 1.0) | CVD: NONE",
+      "sl": 3567.59,
+      "tp": 3520.86,
+      "rr": 1.75,
+      "reason": "SHORT_GAMMA_WALL_BREAKDOWN_EXPANSION",
+      "kronos_score": "NEUTRAL (0.50)",
+      "lbma_phase": "CONTINUOUS_TRADING",
+      "be_locked": false,
+      "partial_taken": false,
+      "opened_at": "02:51 UTC",
+      "partial_pnl": 0.0,
+      "exit_price": 3570.78,
+      "pnl": -75.05,
+      "exit_reason": "STOP_LOSS_HIT"
     }
   ],
   "last_update_id": 21400139,
   "daily": {
     "date": "2026-12-31",
     "trades_opened": 1,
-    "daily_pnl": 118.53
+    "daily_pnl": 43.48
   }
 }
